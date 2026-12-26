@@ -1,0 +1,14 @@
+{
+  "name": "bookmap",
+  "version": "2.0.0",
+  "description": "BookMap — Farg'ona talabalari uchun kitob va print marketplace (server, SQLite, real-time WebSocket, OpenStreetMap, PDF yuklash, Telegram Bot, Gemini AI, PWA & Mini App)",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "license": "MIT"
+}

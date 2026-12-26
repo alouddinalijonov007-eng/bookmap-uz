@@ -1,0 +1,26 @@
+{
+  "name": "BookMap — Kitob va Print Marketplace",
+  "short_name": "BookMap",
+  "description": "Farg‘ona talabalari uchun kitob narxlarini solishtirish, PDF chop etish, ishlatilgan kitoblar savdosi va AI yordamchi.",
+  "lang": "uz",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Farg‘ona talabalari uchun kitob va print marketplace — real narx, xarita, PDF yuklash, Telegram xabarnoma va AI yordamchi.">
+  <title>BookMap — Kitob va Print Marketplace</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="apple-touch-icon" href="/icons/icon.svg">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="" defer></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap top-in">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">B</span>
+      <div>
+        <h1>BookMap</h1>
+        <p>Kitobni toping. Narxni solishtiring. Chop ettiring.</p>
+      </div>
+    </div>
+    <div class="row">
+      <span class="live-pill" id="liveBadge" title="Real vaqt ulanishi"><i class="live-dot" id="liveDot"></i><span id="liveText">Ulanmoqda</span></span>
+      <button class="btn sm line" id="installBtn" hidden>Ilovani o‘rnatish</button>
+      <div class="row" id="userBox"></div>
+    </div>
+  </div>
+  <nav class="wrap tabs" id="tabs" role="tablist" aria-label="Bo‘limlar">
+    <button data-tab="books" role="tab">Kitoblar</button>
+    <button data-tab="sell" role="tab">Kitob sotish</button>
+    <button data-tab="print" role="tab">PDF chop etish</button>
+    <button data-tab="ebooks" role="tab">E-kitob va audio</button>
+    <button data-tab="ai" role="tab">AI yordamchi</button>
+    <button data-tab="cabinet" role="tab">Hamkor kabineti</button>
+    <button data-tab="mod" role="tab" id="modTabBtn" hidden>Moderator</button>
+    <button data-tab="about" role="tab">Loyiha va moliya</button>
+  </nav>
+</header>
+
+<main class="wrap">
+  <div class="hero">
+    <div>
+      <h2>Farg‘ona talabalari uchun kitob va print marketplace</h2>
+      <p>Narx, haqiqiy masofa, real vaqt qoldiq va Telegram xabarnomalar bitta ekranda.</p>
+    </div>
+    <div class="pills" id="heroPills"></div>
+  </div>
+
+  <!-- KITOBLAR -->
+  <section class="panel" id="tab-books">
+    <div class="grid2">
+      <div class="card">
+        <div class="row" style="margin-bottom:12px">
+          <div class="seg" id="mktSeg">
+            <button type="button" data-mkt="store" class="on">Kitob do‘konlari</button>
+            <button type="button" data-mkt="used">Foydalanuvchilardan</button>
+          </div>
+          <input type="search" id="bookQ" placeholder="Kitob yoki muallif: Atomic Habits, IELTS…" aria-label="Kitob qidirish">
+          <select id="bookSort" aria-label="Saralash">
+            <option value="price">Eng arzon</option>
+            <option value="dist">Eng yaqin</option>
+          </select>
+        </div>
+        <div id="booksList"><p class="small">Ma’lumotlar yuklanmoqda…</p></div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <h3>Hamkorlar xaritasi</h3>
+          <button type="button" class="btn line sm" id="geoBtn">Mening joylashuvim</button>
+        </div>
+        <div class="map-box" id="mapBox"></div>
+        <p class="note" id="geoStatus">OpenStreetMap orqali Farg‘ona markazidan masofa hisoblanmoqda. Aniq masofa uchun “Mening joylashuvim”ni bosing.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- KITOB SOTISH -->
+  <section class="panel" id="tab-sell" hidden>
+    <div class="grid2">
+      <div class="card">
+        <h3 style="margin-bottom:4px">O‘qib bo‘lingan kitobingizni soting</h3>
+        <p class="small" style="margin:0 0 12px">Kitobni asl narxidan arzonroq narxda va rasm bilan joylang. Barcha e’lonlar bazada saqlanadi va moderator nazoratidan o‘tadi.</p>
+        <div id="sellGate"></div>
+        <form id="sellForm">
+          <div class="form-grid">
+            <div class="field"><label for="sTitle">Kitob nomi</label><input type="text" id="sTitle" maxlength="80" required></div>
+            <div class="field"><label for="sAuthor">Muallif</label><input type="text" id="sAuthor" maxlength="60"></div>
+            <div class="field"><label for="sOrig">Asl narxi (so‘m)</label><input type="number" id="sOrig" min="1" required></div>
+            <div class="field"><label for="sPrice">Sotuv narxi (so‘m)</label><input type="number" id="sPrice" min="1" required></div>
+            <div class="field"><label for="sCond">Holati</label><select id="sCond"><option>Yangi kabi</option><option>Yaxshi</option><option>Qoniqarli</option></select></div>
+            <div class="field"><label for="sPlace">Qayerda topshirasiz</label><input type="text" id="sPlace" placeholder="Masalan: FarDU yotoqxonasi" maxlength="60"></div>
+          </div>
+          <div class="field" style="margin-bottom:10px">
+            <label for="sImg">Kitob rasmi (ixtiyoriy, JPG/PNG/WebP)</label>
+            <input type="file" id="sImg" accept="image/jpeg,image/png,image/webp">
+            <img id="sImgPreview" class="preview-img" alt="Rasm ko‘rinishi" hidden>
+          </div>
+          <p class="small" id="sellHint" style="margin:0 0 10px">Tavsiya: asl narxning 40–60 foizi.</p>
+          <button class="btn" type="submit" id="sellSubmitBtn">E’lonni joylash</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:8px">Mening e’lonlarim</h3>
+        <div id="myList"></div>
+        <h3 style="margin:14px 0 8px">Mening sotuvlarim</h3>
+        <div id="mySales"></div>
+        <h3 style="margin:14px 0 8px">Mening buyurtmalarim</h3>
+        <div id="myPurchases"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PDF PRINT -->
+  <section class="panel" id="tab-print" hidden>
+    <div class="card">
+      <h3 style="margin-bottom:12px">PDF yuklab, bosmaxona narxini solishtiring</h3>
+      <div class="form-grid">
+        <div class="field">
+          <label for="pdfFile">PDF fayl (serverga yuklanadi)</label>
+          <input type="file" id="pdfFile" accept="application/pdf,.pdf">
+        </div>
+        <div class="field"><label for="pages">Betlar soni</label><input type="number" id="pages" value="100" min="1" max="5000"></div>
+        <div class="field"><label for="ptype">Rang</label><select id="ptype"><option value="0">A4 qora-oq</option><option value="1">A4 rangli (4 baravar)</option></select></div>
+        <div class="field"><label for="pbind">Muqova</label><select id="pbind"><option value="none">Muqovasiz</option><option value="spiral" selected>Spiral (+5 000 so‘m)</option><option value="hard">Qattiq muqova (+25 000 so‘m)</option></select></div>
+        <div class="field"><label for="psort">Saralash</label><select id="psort"><option value="price">Eng arzon</option><option value="dist">Eng yaqin</option><option value="speed">Eng tez</option></select></div>
+      </div>
+      <div class="banner" id="pdfStatus" hidden></div>
+      <div class="banner" id="saving"></div>
+      <div id="printList"></div>
+      <p class="note">PDF fayl yuklanganda server betlar sonini avtomatik sanaydi va fayl tanlangan bosmaxonaga xavfsiz yuboriladi.</p>
+    </div>
+  </section>
+
+  <!-- E-KITOB VA AUDIO -->
+  <section class="panel" id="tab-ebooks" hidden>
+    <div class="card">
+      <div class="player">
+        <div class="grow">
+          <div class="title" id="plTitle">Audio kitob tanlanmagan</div>
+          <input type="range" id="plRange" min="0" max="100" value="0" aria-label="Audio holati" disabled>
+          <div class="small"><span id="plTime">0:00 / 0:00</span> · demo: vaqt tezlashtirilgan</div>
+        </div>
+        <button class="btn" id="plBtn" disabled>Boshlash</button>
+      </div>
+    </div>
+    <div class="seg" id="catSeg" style="margin-bottom:12px"></div>
+    <div id="ebookGrid"></div>
+    <p class="note">Barcha kitoblar demo kontent. Haqiqiy kitoblar uchun nashriyotlar bilan litsenziya shartnomasi kerak bo‘ladi.</p>
+  </section>
+
+  <!-- AI YORDAMCHI -->
+  <section class="panel" id="tab-ai" hidden>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h3>AI yordamchi</h3>
+        <span class="tag warn" id="aiMode">Yuklanmoqda…</span>
+      </div>
+      <p class="small" style="margin:0 0 8px">Javoblar serverdagi haqiqiy ma’lumotlar bazasiga tayanadi. API kalit faqat serverda saqlanadi.</p>
+      <div class="chat" id="chat" role="log" aria-live="polite"></div>
+      <div class="chips" id="chips"></div>
+      <form class="row" id="chatForm">
+        <input type="text" id="chatIn" placeholder="Masalan: 300 bet, ertaga kerak" aria-label="Savol" maxlength="400">
+        <button class="btn" type="submit" id="chatSend">Yuborish</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- HAMKOR KABINETI -->
+  <section class="panel" id="tab-cabinet" hidden>
+    <div id="cabLocked" class="card" hidden>
+      <h3 style="margin-bottom:6px">Hamkor kabinetiga kirish</h3>
+      <p class="small" style="margin:0 0 12px">Har bir kitob do‘koni va bosmaxona faqat o‘z login/paroli bilan kirib, o‘z narx, qoldiq va buyurtmalarini ko‘radi.</p>
+      <form id="partnerLoginForm" class="form-grid">
+        <div class="field"><label for="plUser">Hamkor logini</label><input type="text" id="plUser" placeholder="Masalan: store_a" required></div>
+        <div class="field"><label for="plPass">Parol</label><input type="password" id="plPass" required></div>
+        <div class="field" style="display:flex;align-items:flex-end"><button class="btn" type="submit" style="width:100%">Kabinetga kirish</button></div>
+      </form>
+      <details class="hint">
+        <summary>Demo hamkor loginlari (sinov uchun)</summary>
+        <p style="margin:6px 0 0">
+          Do‘konlar: <code>store_a</code>, <code>store_b</code>, <code>store_c</code><br>
+          Bosmaxonalar: <code>print_a</code>, <code>print_b</code>, <code>print_c</code><br>
+          Standart parol: <code>hamkor12345</code> (serverda <code>.env</code> orqali o‘zgartiriladi).
+        </p>
+      </details>
+    </div>
+
+    <div id="cabAuthed" hidden>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div>
+            <h3 id="cabTitle">Kabinet</h3>
+            <p class="small" id="cabSubtitle" style="margin:2px 0 0"></p>
+          </div>
+          <div class="row">
+            <select id="adminPartnerSel" hidden aria-label="Hamkor tanlash"></select>
+            <button type="button" class="btn line sm" id="cabLogoutBtn">Chiqish</button>
+          </div>
+        </div>
+        <div class="kpis" id="cabKpis"></div>
+        <div id="cabBody"></div>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:10px">Buyurtmalar</h3>
+        <div id="cabOrders"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODERATOR PANEL -->
+  <section class="panel" id="tab-mod" hidden>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div>
+          <h3>Moderator paneli</h3>
+          <p class="small" style="margin:2px 0 0">Shikoyatlar va soxta e’lonlarni nazorat qilish.</p>
+        </div>
+        <button type="button" class="btn line sm" id="modRefreshBtn">Yangilash</button>
+      </div>
+      <div class="kpis" id="modKpis"></div>
+      <h3 style="margin:12px 0 8px;font-size:15px">Kelib tushgan shikoyatlar</h3>
+      <div id="modReports"></div>
+      <h3 style="margin:16px 0 8px;font-size:15px">Barcha e’lonlar</h3>
+      <div id="modListings"></div>
+    </div>
+  </section>
+
+  <!-- LOYIHA VA MOLIYA -->
+  <section class="panel" id="tab-about" hidden>
+    <div class="card">
+      <h3 style="margin-bottom:10px">Qanday ishlaydi</h3>
+      <div class="steps">
+        <div class="step"><b><em>1</em>Hamkor</b><span class="small">Parolli kabinetda narx, qoldiq va Telegram Chat ID ni kiritadi.</span></div>
+        <div class="step"><b><em>2</em>Talaba</b><span class="small">Xaritada masofani ko‘radi, narxni solishtiradi, AI’dan maslahat oladi.</span></div>
+        <div class="step"><b><em>3</em>Buyurtma</b><span class="small">Kitob band qiladi yoki PDF yuklab bosmaxonaga yuboradi.</span></div>
+        <div class="step"><b><em>4</em>Xabarnoma</b><span class="small">Telegram bot hamkorga yangi buyurtma, talabaga tayyorlik xabarini yuboradi.</span></div>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3 style="margin-bottom:4px">Daromad hisobi (namuna)</h3>
+        <p class="small" style="margin:0 0 12px">Raqamlarni o‘zgartirib ko‘ring. Bu hisoblash namunasi, prognoz emas.</p>
+        <div class="form-grid">
+          <div class="field"><label for="cOrders">Oylik buyurtmalar</label><input type="number" id="cOrders" value="500" min="0"></div>
+          <div class="field"><label for="cAvg">O‘rtacha buyurtma (so‘m)</label><input type="number" id="cAvg" value="50000" min="0"></div>
+          <div class="field"><label for="cRate">Komissiya (%)</label><input type="number" id="cRate" value="5" min="0" max="100" step="0.5"></div>
+          <div class="field"><label for="cStud">Talabalar soni</label><input type="number" id="cStud" value="400" min="0"></div>
+          <div class="field"><label for="cPaid">Pullik foydalanuvchilar (%)</label><input type="number" id="cPaid" value="30" min="0" max="100"></div>
+          <div class="field"><label for="cFee">Yillik to‘lov (so‘m)</label><input type="number" id="cFee" value="20000" min="0"></div>
+        </div>
+        <div class="result" id="calcOut"></div>
+      </div>
+      <div>
+        <div class="card">
+          <h3 style="margin-bottom:8px">Pilot ko‘rsatkichlari (bazadan)</h3>
+          <div id="goals"></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-bottom:8px">Tizim holati</h3>
+          <div class="small" id="sysStatus" style="line-height:1.8"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- MODALLAR -->
+<div class="backdrop" id="mOrder">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mOrderT">
+    <h3 id="mOrderT">Buyurtmani tasdiqlash</h3>
+    <p id="mOrderD" class="small"></p>
+    <div class="field" style="margin-bottom:10px"><label for="custName">Ismingiz</label><input type="text" id="custName" maxlength="60"></div>
+    <div class="field"><label for="custTg">Telegram username</label><input type="text" id="custTg" placeholder="@username" maxlength="40"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button class="btn line" data-close>Bekor qilish</button>
+      <button class="btn" id="orderOk">Tasdiqlash</button>
+    </div>
+  </div>
+</div>
+
+<div class="backdrop" id="mAuth">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mAuthT">
+    <h3 id="mAuthT">Hisobga kirish</h3>
+    <div class="seg" id="authSeg" style="margin:10px 0 12px">
+      <button type="button" data-amode="login" class="on">Kirish</button>
+      <button type="button" data-amode="reg">Ro‘yxatdan o‘tish</button>
+    </div>
+
+    <form id="loginForm">
+      <div class="field" style="margin-bottom:10px"><label for="lUser">Telegram username yoki login</label><input type="text" id="lUser" placeholder="@username" maxlength="50" required></div>
+      <div class="field" style="margin-bottom:10px"><label for="lPass">Parol</label><input type="password" id="lPass" required></div>
+      <div id="tgWidgetSlot" style="margin:10px 0"></div>
+      <div class="row" style="justify-content:flex-end;margin-top:14px">
+        <button type="button" class="btn line" data-close>Bekor qilish</button>
+        <button class="btn" type="submit">Kirish</button>
+      </div>
+    </form>
+
+    <form id="regForm" hidden>
+      <p class="small">Pilot davrida bepul. Faqat ism, Telegram username va shifrlangan parol saqlanadi.</p>
+      <div class="field" style="margin-bottom:10px"><label for="rName">Ism</label><input type="text" id="rName" maxlength="60" required></div>
+      <div class="field" style="margin-bottom:10px"><label for="rTg">Telegram username</label><input type="text" id="rTg" placeholder="@username" maxlength="40" required></div>
+      <div class="field" style="margin-bottom:10px"><label for="rPass">Parol (kamida 6 belgi)</label><input type="password" id="rPass" minlength="6" required></div>
+      <div class="field"><label for="rUni">Universitet</label>
+        <select id="rUni">
+          <option>Farg‘ona davlat universiteti</option>
+          <option>Farg‘ona politexnika instituti</option>
+          <option>TATU Farg‘ona filiali</option>
+          <option>Boshqa</option>
+        </select>
+      </div>
+      <div class="row" style="justify-content:flex-end;margin-top:14px">
+        <button type="button" class="btn line" data-close>Bekor qilish</button>
+        <button class="btn" type="submit">Ro‘yxatdan o‘tish</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="backdrop" id="mReport">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mReportT">
+    <h3 id="mReportT">E’lon ustidan shikoyat</h3>
+    <p id="mReportD" class="small"></p>
+    <form id="reportForm">
+      <div class="field" style="margin-bottom:10px">
+        <label for="repReason">Sabab</label>
+        <select id="repReason" required>
+          <option value="Soxta e’lon yoki firibgarlik">Soxta e’lon yoki firibgarlik</option>
+          <option value="Noto‘g‘ri narx yoki ma’lumot">Noto‘g‘ri narx yoki ma’lumot</option>
+          <option value="Kitob allaqachon sotilgan">Kitob allaqachon sotilgan</option>
+          <option value="Noo‘rin kontent / rasm">Noo‘rin kontent / rasm</option>
+          <option value="Boshqa">Boshqa</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="repDetails">Qo‘shimcha izoh (ixtiyoriy)</label>
+        <textarea id="repDetails" rows="3" maxlength="300" placeholder="Muammoni qisqacha yozing…"></textarea>
+      </div>
+      <div class="row" style="justify-content:flex-end;margin-top:14px">
+        <button type="button" class="btn line" data-close>Bekor qilish</button>
+        <button class="btn danger" type="submit">Shikoyat yuborish</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="backdrop" id="mRead">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mReadT">
+    <h3 id="mReadT"></h3>
+    <div id="mReadB" style="line-height:1.65"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button class="btn line" data-close>Yopish</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+<script src="/app.js" defer></script>
+</body>
+</html>
