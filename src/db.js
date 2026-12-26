@@ -120,7 +120,9 @@ function initSchema() {
       tag TEXT NOT NULL,
       minutes INTEGER NOT NULL,
       color TEXT NOT NULL,
-      sample_json TEXT NOT NULL
+      sample_json TEXT NOT NULL,
+      pdf_path TEXT DEFAULT NULL,
+      audio_path TEXT DEFAULT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_offers_store ON offers(store_id);
@@ -235,6 +237,10 @@ function seedIfEmpty() {
 }
 
 initSchema();
+// Mavjud bazalarda ebooks jadvaliga pdf_path / audio_path ustunlarini xavfsiz qo'shish
+const ebookCols = new Set(db.prepare('PRAGMA table_info(ebooks)').all().map(c => c.name));
+if (!ebookCols.has('pdf_path')) db.exec('ALTER TABLE ebooks ADD COLUMN pdf_path TEXT DEFAULT NULL');
+if (!ebookCols.has('audio_path')) db.exec('ALTER TABLE ebooks ADD COLUMN audio_path TEXT DEFAULT NULL');
 seedIfEmpty();
 
 function listPartners(userLat, userLng) {
@@ -279,8 +285,18 @@ function listUsedBooks(includeAll = false) {
 }
 
 function listEbooks() {
-  return db.prepare(`SELECT id, cat, title, tag, minutes AS min, color, sample_json FROM ebooks ORDER BY id`).all()
-    .map(e => ({ id: e.id, cat: e.cat, title: e.title, tag: e.tag, min: e.min, color: e.color, text: JSON.parse(e.sample_json) }));
+  return db.prepare(`SELECT id, cat, title, tag, minutes AS min, color, sample_json, pdf_path AS pdfPath, audio_path AS audioPath FROM ebooks ORDER BY rowid DESC`).all()
+    .map(e => ({
+      id: e.id,
+      cat: e.cat,
+      title: e.title,
+      tag: e.tag,
+      min: e.min,
+      color: e.color,
+      text: JSON.parse(e.sample_json),
+      pdfPath: e.pdfPath || null,
+      audioPath: e.audioPath || null
+    }));
 }
 
 function nextOrderNo() {

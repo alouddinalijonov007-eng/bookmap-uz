@@ -230,6 +230,31 @@
       <h3 style="margin:16px 0 8px;font-size:15px">Barcha e’lonlar</h3>
       <div id="modListings"></div>
     </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:4px">E-kitob va audio yuklash</h3>
+      <p class="small" style="margin:0 0 12px">Yangi adabiy yoki ilmiy e-kitob (PDF/matn) va audio (MP3/M4A/WAV/OGG) qo‘shing — darhol barcha foydalanuvchilarda ko‘rinadi.</p>
+      <form id="ebookUploadForm">
+        <div class="form-grid">
+          <div class="field"><label for="ebTitle">Kitob nomi</label><input type="text" id="ebTitle" maxlength="100" required placeholder="Masalan: O‘tkan kunlar"></div>
+          <div class="field"><label for="ebCat">Bo‘lim</label><select id="ebCat"><option value="adabiy">Adabiy kitoblar</option><option value="ilmiy">Ilmiy kitoblar</option></select></div>
+          <div class="field"><label for="ebTag">Teg / janr</label><input type="text" id="ebTag" maxlength="40" placeholder="Masalan: Roman, Tarix"></div>
+          <div class="field"><label for="ebMin">Audio davomiyligi (daq.)</label><input type="number" id="ebMin" min="1" max="2000" value="30"></div>
+          <div class="field"><label for="ebColor">Muqova rangi</label><input type="color" id="ebColor" value="#0f766e" style="height:40px;padding:3px"></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="ebPdf">Kitob PDF fayli (ixtiyoriy)</label><input type="file" id="ebPdf" accept="application/pdf,.pdf"></div>
+          <div class="field"><label for="ebAudio">Audio fayli (ixtiyoriy, MP3/M4A/WAV/OGG)</label><input type="file" id="ebAudio" accept="audio/*,.mp3,.m4a,.wav,.ogg"></div>
+        </div>
+        <div class="field" style="margin-bottom:10px">
+          <label for="ebText">Qisqa namuna matn (har bir paragraf yangi qatorda)</label>
+          <textarea id="ebText" rows="3" maxlength="3000" placeholder="Kitobdan namuna matn yozing…"></textarea>
+        </div>
+        <button class="btn" type="submit" id="ebUploadBtn">E-kitobni yuklash</button>
+      </form>
+      <h3 style="margin:16px 0 8px;font-size:15px">Mavjud e-kitoblar</h3>
+      <div id="modEbooks"></div>
+    </div>
   </section>
 
   <!-- LOYIHA VA MOLIYA -->

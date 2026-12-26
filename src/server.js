@@ -150,7 +150,7 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
 
   try {
-    /* ---------- Yuklangan e'lon rasmlari ---------- */
+    /* ---------- Yuklangan e'lon rasmlari, e-kitob PDF va audio fayllari ---------- */
     if (method === 'GET' && pathname.startsWith('/uploads/images/')) {
       const safeName = path.basename(pathname);
       if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(safeName)) {
@@ -159,6 +159,61 @@ const server = http.createServer(async (req, res) => {
       const target = path.join(config.IMG_DIR, safeName);
       if (!serveStaticFile(res, target, 'public, max-age=86400')) {
         return sendJson(res, 404, { error: 'Rasm topilmadi.' });
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/uploads/ebooks/')) {
+      const safeName = path.basename(pathname);
+      if (!/^[a-zA-Z0-9_-]+\.pdf$/.test(safeName)) {
+        return sendJson(res, 404, { error: 'E-kitob fayli topilmadi.' });
+      }
+      const target = path.join(config.EBOOK_DIR, safeName);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return sendJson(res, 404, { error: 'E-kitob fayli topilmadi.' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="${safeName}"`,
+        'Cache-Control': 'public, max-age=3600'
+      });
+      fs.createReadStream(target).pipe(res);
+      return;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/uploads/audio/')) {
+      const safeName = path.basename(pathname);
+      if (!/^[a-zA-Z0-9_-]+\.(mp3|m4a|wav|ogg)$/.test(safeName)) {
+        return sendJson(res, 404, { error: 'Audio fayl topilmadi.' });
+      }
+      const target = path.join(config.AUDIO_DIR, safeName);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return sendJson(res, 404, { error: 'Audio fayl topilmadi.' });
+      }
+      const ext = path.extname(safeName).toLowerCase();
+      const audioMime = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg' }[ext] || 'audio/mpeg';
+      const stat = fs.statSync(target);
+      const range = req.headers.range;
+      if (range) {
+        const parts = range.replace(/bytes=/, '').split('-');
+        const start = Math.min(stat.size - 1, Math.max(0, parseInt(parts[0], 10) || 0));
+        const end = parts[1] ? Math.min(stat.size - 1, parseInt(parts[1], 10)) : stat.size - 1;
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': (end - start) + 1,
+          'Content-Type': audioMime,
+          'Cache-Control': 'public, max-age=3600'
+        });
+        fs.createReadStream(target, { start, end }).pipe(res);
+      } else {
+        res.writeHead(200, {
+          'Accept-Ranges': 'bytes',
+          'Content-Length': stat.size,
+          'Content-Type': audioMime,
+          'Cache-Control': 'public, max-age=3600'
+        });
+        fs.createReadStream(target).pipe(res);
       }
       return;
     }
@@ -812,7 +867,86 @@ const server = http.createServer(async (req, res) => {
           ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END, r.id DESC
         `).all();
         const usedBooks = listUsedBooks(true);
-        return sendJson(res, 200, { reports, usedBooks, stats: getStats(), partners: listPartners() });
+        return sendJson(res, 200, { reports, usedBooks, ebooks: listEbooks(), stats: getStats(), partners: listPartners() });
+      }
+
+      // Moderator: yangi e-kitob / audio yuklash
+      if (method === 'POST' && pathname === '/api/admin/ebooks') {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const maxTotal = config.MAX_PDF_BYTES + config.MAX_AUDIO_BYTES + 2 * 1024 * 1024;
+        const { fields, files } = await parseMultipart(req, maxTotal);
+
+        const title = cleanText(fields.title, 100);
+        const cat = fields.cat === 'adabiy' ? 'adabiy' : 'ilmiy';
+        const tag = cleanText(fields.tag, 40) || (cat === 'adabiy' ? 'Adabiyot' : 'Darslik');
+        const minutes = toPosInt(fields.minutes || 30, 1, 2000) || 30;
+        const rawColor = cleanText(fields.color, 12);
+        const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : '#0f766e';
+        const rawText = String(fields.text || '').trim();
+        const textLines = rawText
+          ? rawText.split(/\r?\n+/).map(l => cleanText(l, 600)).filter(Boolean).slice(0, 30)
+          : ['Ushbu kitobning to‘liq matnini PDF tugmasi orqali ochishingiz yoki audio sifatida tinglashingiz mumkin.'];
+
+        if (!title) return sendJson(res, 400, { error: 'Kitob nomini kiriting.' });
+
+        let pdfPath = null;
+        if (files.pdf && files.pdf.size > 0) {
+          if (files.pdf.size > config.MAX_PDF_BYTES) {
+            return sendJson(res, 413, { error: `PDF hajmi ${Math.round(config.MAX_PDF_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+          }
+          if (!isPdfBuffer(files.pdf.buffer)) {
+            return sendJson(res, 400, { error: 'E-kitob fayli haqiqiy PDF bo‘lishi kerak.' });
+          }
+          const pdfName = `eb_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.pdf`;
+          fs.writeFileSync(path.join(config.EBOOK_DIR, pdfName), files.pdf.buffer, { mode: 0o644 });
+          pdfPath = `/uploads/ebooks/${pdfName}`;
+        }
+
+        let audioPath = null;
+        if (files.audio && files.audio.size > 0) {
+          if (files.audio.size > config.MAX_AUDIO_BYTES) {
+            return sendJson(res, 413, { error: `Audio hajmi ${Math.round(config.MAX_AUDIO_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+          }
+          const ext = path.extname(files.audio.originalName || '').toLowerCase();
+          if (!['.mp3', '.m4a', '.wav', '.ogg'].includes(ext)) {
+            return sendJson(res, 400, { error: 'Audio fayl faqat MP3, M4A, WAV yoki OGG formatida bo‘lishi kerak.' });
+          }
+          const audioName = `au_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
+          fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o644 });
+          audioPath = `/uploads/audio/${audioName}`;
+        }
+
+        const id = `eb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        db.prepare(`
+          INSERT INTO ebooks (id, cat, title, tag, minutes, color, sample_json, pdf_path, audio_path)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, cat, title, tag, minutes, color, JSON.stringify(textLines), pdfPath, audioPath);
+
+        const ebooks = listEbooks();
+        ws.broadcast('ebooks_updated', ebooks);
+        return sendJson(res, 201, { id, ebooks });
+      }
+
+      // Moderator: e-kitobni o'chirish
+      if (method === 'DELETE' && pathname.startsWith('/api/admin/ebooks/')) {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const id = cleanText(decodeURIComponent(pathname.slice('/api/admin/ebooks/'.length)), 60);
+        const row = db.prepare('SELECT * FROM ebooks WHERE id = ?').get(id);
+        if (!row) return sendJson(res, 404, { error: 'E-kitob topilmadi.' });
+        if (row.pdf_path) {
+          const p = path.join(config.EBOOK_DIR, path.basename(row.pdf_path));
+          if (fs.existsSync(p)) try { fs.unlinkSync(p); } catch {}
+        }
+        if (row.audio_path) {
+          const a = path.join(config.AUDIO_DIR, path.basename(row.audio_path));
+          if (fs.existsSync(a)) try { fs.unlinkSync(a); } catch {}
+        }
+        db.prepare('DELETE FROM ebooks WHERE id = ?').run(id);
+        const ebooks = listEbooks();
+        ws.broadcast('ebooks_updated', ebooks);
+        return sendJson(res, 200, { ok: true, ebooks });
       }
 
       if (method === 'POST' && pathname.match(/^\/api\/admin\/reports\/\d+\/action$/)) {

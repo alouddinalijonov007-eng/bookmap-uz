@@ -222,6 +222,10 @@ function connectWebSocket() {
         renderHero();
         if (!$('tab-sell').hidden) renderSell();
         if (!$('tab-mod').hidden) loadModeratorDashboard();
+      } else if (msg.event === 'ebooks_updated') {
+        state.ebooks = msg.data || [];
+        renderEbooks();
+        if (!$('tab-mod').hidden) loadModeratorDashboard();
       } else if (msg.event === 'stats_updated') {
         state.stats = msg.data || state.stats;
         renderHero();
@@ -811,15 +815,26 @@ $('orderOk').onclick = async () => {
 };
 
 /* ---------- E-kitob va audio ---------- */
-const pl = { cur: null, sec: 0, total: 0, playing: false, timer: null };
+const pl = { cur: null, sec: 0, total: 0, playing: false, timer: null, audio: new Audio() };
 const mmss = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+
+pl.audio.addEventListener('timeupdate', () => {
+  if (!pl.cur || !pl.cur.audioPath) return;
+  pl.sec = pl.audio.currentTime || 0;
+  pl.total = Number.isFinite(pl.audio.duration) && pl.audio.duration > 0 ? pl.audio.duration : pl.total;
+  drawPlayer();
+});
+pl.audio.addEventListener('ended', () => {
+  pl.playing = false;
+  drawPlayer();
+});
 
 function renderEbooks() {
   const ebooks = state.ebooks;
   const cats = [
     ['all', 'Hammasi', ebooks.length],
-    ['adabiy', 'Adabiy kitoblar', ebooks.filter(e => e.cat === 'adabiy').length],
-    ['ilmiy', 'Ilmiy kitoblar', ebooks.filter(e => e.cat === 'ilmiy').length]
+    ['adabiy', 'Adabiy', ebooks.filter(e => e.cat === 'adabiy').length],
+    ['ilmiy', 'Ilmiy', ebooks.filter(e => e.cat === 'ilmiy').length]
   ];
   $('catSeg').innerHTML = cats.map(([k, l, c]) => `<button type="button" data-cat="${k}" class="${state.ebCat === k ? 'on' : ''}">${l} (${c})</button>`).join('');
   $('catSeg').querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { state.ebCat = b.dataset.cat; renderEbooks(); });
@@ -827,12 +842,17 @@ function renderEbooks() {
   const card = b => `
     <div class="card" style="margin:0">
       <div class="cover" style="background:${esc(b.color)}">${esc(b.title)}</div>
-      <div class="meta" style="margin-bottom:8px"><span>${esc(b.tag)}</span><span>Audio: ${b.min} daqiqa</span></div>
+      <div class="meta" style="margin-bottom:8px">
+        <span>${esc(b.tag)}</span>
+        <span>${b.audioPath ? 'Audio (MP3)' : `Audio: ${b.min} daq.`}</span>
+        ${b.pdfPath ? '<span class="tag">PDF bor</span>' : ''}
+      </div>
       <div class="row">
         <button class="btn line sm" data-read="${esc(b.id)}">Namuna o‘qish</button>
+        ${b.pdfPath ? `<a class="btn blue sm" href="${esc(b.pdfPath)}" target="_blank" rel="noopener">PDF ochish</a>` : ''}
         <button class="btn sm" data-listen="${esc(b.id)}">Audio tinglash</button>
       </div>
-      <p class="note">${state.user ? 'To‘liq kitob pilot davrida bepul bo‘ladi.' : 'To‘liq kitob uchun tizimga kiring.'}</p>
+      <p class="note">${b.pdfPath || b.audioPath ? 'Yuklangan haqiqiy fayl — darhol ochib o‘qing yoki tinglang.' : (state.user ? 'To‘liq kitob pilot davrida bepul bo‘ladi.' : 'To‘liq kitob uchun tizimga kiring.')}</p>
     </div>`;
 
   const sec = (k, l) => {
@@ -844,7 +864,8 @@ function renderEbooks() {
     const b = ebooks.find(e => e.id === x.dataset.read);
     $('mReadT').textContent = b.title;
     $('mReadB').innerHTML = b.text.map(p => `<p>${esc(p)}</p>`).join('') +
-      `<p class="small">${state.user ? 'Demo versiyada faqat namuna matn bor.' : 'To‘liq matn uchun ro‘yxatdan o‘ting.'}</p>`;
+      (b.pdfPath ? `<p><a class="btn blue sm" href="${esc(b.pdfPath)}" target="_blank" rel="noopener">To‘liq PDF ni ochish</a></p>` : '') +
+      `<p class="small">${b.pdfPath ? '' : (state.user ? 'Demo versiyada faqat namuna matn bor.' : 'To‘liq matn uchun ro‘yxatdan o‘ting.')}</p>`;
     openModal('mRead');
   });
   $('ebookGrid').querySelectorAll('[data-listen]').forEach(x => x.onclick = () => loadTrack(x.dataset.listen));
@@ -856,7 +877,14 @@ function loadTrack(id) {
   if (!b) return;
   clearInterval(pl.timer);
   stopSpeech();
+  pl.audio.pause();
   Object.assign(pl, { cur: b, sec: 0, total: b.min * 60, playing: false });
+  if (b.audioPath) {
+    pl.audio.src = b.audioPath;
+    pl.audio.currentTime = 0;
+  } else {
+    pl.audio.removeAttribute('src');
+  }
   $('plTitle').textContent = b.title;
   $('plRange').disabled = false;
   $('plRange').value = 0;
@@ -872,6 +900,19 @@ function drawPlayer() {
 function togglePlay() {
   if (!pl.cur) return;
   pl.playing = !pl.playing;
+  if (pl.cur.audioPath) {
+    if (pl.playing) {
+      pl.audio.play().catch(() => {
+        pl.playing = false;
+        toast('Audio faylni ijro etib bo‘lmadi.');
+        drawPlayer();
+      });
+    } else {
+      pl.audio.pause();
+    }
+    drawPlayer();
+    return;
+  }
   if (pl.playing) {
     pl.timer = setInterval(() => {
       pl.sec = Math.min(pl.total, pl.sec + 5);
@@ -893,7 +934,14 @@ function togglePlay() {
   drawPlayer();
 }
 $('plBtn').onclick = togglePlay;
-$('plRange').oninput = e => { pl.sec = Math.round(e.target.value / 100 * pl.total); drawPlayer(); };
+$('plRange').oninput = e => {
+  const newSec = Math.round(e.target.value / 100 * pl.total);
+  pl.sec = newSec;
+  if (pl.cur && pl.cur.audioPath && Number.isFinite(pl.audio.duration)) {
+    pl.audio.currentTime = newSec;
+  }
+  drawPlayer();
+};
 
 /* ---------- AI yordamchi (serverda) ---------- */
 function addMsg(text, who) {
@@ -1169,10 +1217,63 @@ async function loadModeratorDashboard() {
         loadModeratorDashboard();
       } catch (err) { toast(err.message); }
     });
+
+    const modEbList = data.ebooks || state.ebooks || [];
+    $('modEbooks').innerHTML = modEbList.length ? modEbList.map(eb => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(eb.title)} <small>${eb.cat === 'adabiy' ? 'Adabiy' : 'Ilmiy'} · ${esc(eb.tag)}</small></div>
+          <div class="meta">
+            <span>${eb.pdfPath ? 'PDF yuklangan' : 'Faqat matn'}</span>
+            <span>${eb.audioPath ? 'MP3 yuklangan' : `Demo audio (${eb.min} daq.)`}</span>
+          </div>
+        </div>
+        <button class="btn danger sm" data-eb-del="${esc(eb.id)}">O‘chirish</button>
+      </div>`).join('') : '<p class="small">Hozircha e-kitob yo‘q.</p>';
+
+    $('modEbooks').querySelectorAll('[data-eb-del]').forEach(b => b.onclick = async () => {
+      try {
+        const res = await api(`/api/admin/ebooks/${encodeURIComponent(b.dataset.ebDel)}`, { method: 'DELETE' });
+        state.ebooks = res.ebooks;
+        renderEbooks();
+        loadModeratorDashboard();
+        toast('E-kitob o‘chirildi.');
+      } catch (err) { toast(err.message); }
+    });
   } catch (err) {
     toast(err.message);
   }
 }
+
+$('ebookUploadForm').onsubmit = async e => {
+  e.preventDefault();
+  const btn = $('ebUploadBtn');
+  btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append('title', $('ebTitle').value.trim());
+    fd.append('cat', $('ebCat').value);
+    fd.append('tag', $('ebTag').value.trim());
+    fd.append('minutes', $('ebMin').value);
+    fd.append('color', $('ebColor').value);
+    fd.append('text', $('ebText').value.trim());
+    if ($('ebPdf').files[0]) fd.append('pdf', $('ebPdf').files[0]);
+    if ($('ebAudio').files[0]) fd.append('audio', $('ebAudio').files[0]);
+
+    const res = await api('/api/admin/ebooks', { method: 'POST', body: fd });
+    state.ebooks = res.ebooks;
+    e.target.reset();
+    $('ebColor').value = '#0f766e';
+    $('ebMin').value = '30';
+    renderEbooks();
+    loadModeratorDashboard();
+    toast('Yangi e-kitob va audio yuklandi! Endi barcha foydalanuvchilarda ko‘rinadi.');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 /* ---------- Loyiha va moliya ---------- */
 const num = id => Math.max(0, parseFloat($(id).value) || 0);

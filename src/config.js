@@ -49,10 +49,14 @@ const DB_PATH = path.resolve(ROOT_DIR, process.env.DB_PATH || './data/bookmap.sq
 const UPLOADS_DIR = path.resolve(ROOT_DIR, process.env.UPLOADS_DIR || './uploads');
 const PDF_DIR = path.join(UPLOADS_DIR, 'pdfs');
 const IMG_DIR = path.join(UPLOADS_DIR, 'images');
+const EBOOK_DIR = path.join(UPLOADS_DIR, 'ebooks');
+const AUDIO_DIR = path.join(UPLOADS_DIR, 'audio');
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 fs.mkdirSync(PDF_DIR, { recursive: true });
 fs.mkdirSync(IMG_DIR, { recursive: true });
+fs.mkdirSync(EBOOK_DIR, { recursive: true });
+fs.mkdirSync(AUDIO_DIR, { recursive: true });
 
 module.exports = {
   ROOT_DIR,
@@ -68,8 +72,11 @@ module.exports = {
   UPLOADS_DIR,
   PDF_DIR,
   IMG_DIR,
+  EBOOK_DIR,
+  AUDIO_DIR,
   MAX_PDF_BYTES: (parseFloat(process.env.MAX_PDF_MB) || 25) * 1024 * 1024,
   MAX_IMAGE_BYTES: (parseFloat(process.env.MAX_IMAGE_MB) || 5) * 1024 * 1024,
+  MAX_AUDIO_BYTES: (parseFloat(process.env.MAX_AUDIO_MB) || 50) * 1024 * 1024,
   TELEGRAM_BOT_TOKEN: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
   TELEGRAM_BOT_USERNAME: (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, ''),
   TELEGRAM_ADMIN_CHAT_ID: (process.env.TELEGRAM_ADMIN_CHAT_ID || '').trim(),
