@@ -1248,7 +1248,12 @@ async function loadModeratorDashboard() {
 $('ebookUploadForm').onsubmit = async e => {
   e.preventDefault();
   const btn = $('ebUploadBtn');
+  const st = $('ebUploadStatus');
   btn.disabled = true;
+  btn.textContent = 'Yuklanmoqda…';
+  st.hidden = false;
+  st.className = 'banner warn';
+  st.textContent = 'Fayllar serverga yuklanmoqda, iltimos kuting…';
   try {
     const fd = new FormData();
     fd.append('title', $('ebTitle').value.trim());
@@ -1265,13 +1270,18 @@ $('ebookUploadForm').onsubmit = async e => {
     e.target.reset();
     $('ebColor').value = '#0f766e';
     $('ebMin').value = '30';
+    st.className = 'banner';
+    st.textContent = 'E-kitob muvaffaqiyatli yuklandi!';
     renderEbooks();
     loadModeratorDashboard();
     toast('Yangi e-kitob va audio yuklandi! Endi barcha foydalanuvchilarda ko‘rinadi.');
   } catch (err) {
+    st.className = 'banner err';
+    st.textContent = 'Xatolik: ' + err.message;
     toast(err.message);
   } finally {
     btn.disabled = false;
+    btn.textContent = 'E-kitobni yuklash';
   }
 };
 
