@@ -1,0 +1,13 @@
+name: Keep BookMap Awake
+
+on:
+  schedule:
+    - cron: '*/12 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping health endpoint
+        run: curl -fsS --max-time 30 https://bookmap-0ror.onrender.com/api/health || true

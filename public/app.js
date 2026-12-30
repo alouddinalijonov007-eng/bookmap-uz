@@ -1659,6 +1659,28 @@ detectAudioDuration($('ebAudio'), $('ebMin'), $('ebDurationSec'));
 detectAudioDuration($('chAudio'), null, $('chDurationSec'));
 
 $('modRefreshBtn').onclick = loadModeratorDashboard;
+$('restoreFile').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (!confirm('Diqqat! Hozirgi ma’lumotlar o‘rniga zaxira fayldagi ma’lumotlar tiklanadi. Davom etasizmi?')) {
+    e.target.value = '';
+    return;
+  }
+  try {
+    const fd = new FormData();
+    fd.append('backup', f);
+    await api('/api/admin/restore', { method: 'POST', body: fd });
+    toast('Baza zaxiradan muvaffaqiyatli tiklandi!');
+    await refreshOffersAndPartners();
+    state.ebooks = (await api('/api/bootstrap')).ebooks;
+    renderEbooks();
+    loadModeratorDashboard();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    e.target.value = '';
+  }
+};
 async function loadModeratorDashboard() {
   if (!state.user || state.user.role !== 'admin') return;
   try {
@@ -1889,6 +1911,8 @@ $('ebookUploadForm').onsubmit = async e => {
     if ($('ebCover').files[0]) fd.append('cover', $('ebCover').files[0]);
     if ($('ebPdf').files[0]) fd.append('pdf', $('ebPdf').files[0]);
     if ($('ebAudio').files[0]) fd.append('audio', $('ebAudio').files[0]);
+    if ($('ebPdfUrl').value.trim()) fd.append('pdfUrl', $('ebPdfUrl').value.trim());
+    if ($('ebAudioUrl').value.trim()) fd.append('audioUrl', $('ebAudioUrl').value.trim());
 
     await api('/api/admin/ebooks', { method: 'POST', body: fd });
     e.target.reset();

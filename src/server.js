@@ -1078,15 +1078,21 @@ const server = http.createServer(async (req, res) => {
         }
         db.prepare(`UPDATE ebooks SET views_count = views_count + 1 WHERE id = ?`).run(id);
         const chapters = db.prepare(`SELECT id, chapter_no AS chapterNo, title, audio_path AS audioPath, duration_sec AS durationSec, text_content AS textContent FROM ebook_chapters WHERE ebook_id = ? ORDER BY chapter_no ASC, id ASC`).all(id);
-        const pdfUrl = eb.pdf_path ? `/api/media/ebook/${signMediaToken({ kind: 'ebook', uid: user.id, file: path.basename(eb.pdf_path) }, 900)}` : null;
-        const audioUrl = eb.audio_path ? `/api/media/audio/${signMediaToken({ kind: 'audio', uid: user.id, file: path.basename(eb.audio_path) }, 900)}` : null;
+        const makeMediaUrl = (kind, rawPath) => {
+          if (!rawPath) return null;
+          if (/^https?:\/\//i.test(rawPath)) return rawPath;
+          const prefix = kind === 'ebook' ? '/api/media/ebook/' : '/api/media/audio/';
+          return prefix + signMediaToken({ kind, uid: user.id, file: path.basename(rawPath) }, 900);
+        };
+        const pdfUrl = makeMediaUrl('ebook', eb.pdf_path);
+        const audioUrl = makeMediaUrl('audio', eb.audio_path);
         const chOut = chapters.map(c => ({
           id: c.id,
           chapterNo: c.chapterNo,
           title: c.title,
           durationSec: c.durationSec,
           textContent: c.textContent,
-          audioUrl: c.audioPath ? `/api/media/audio/${signMediaToken({ kind: 'audio', uid: user.id, file: path.basename(c.audioPath) }, 900)}` : null
+          audioUrl: makeMediaUrl('audio', c.audioPath)
         }));
         return sendJson(res, 200, { pdfUrl, audioUrl, chapters: chOut });
       }
@@ -1279,6 +1285,49 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // Moderator: SQLite baza zaxirasini tiklash
+      if (method === 'POST' && pathname === '/api/admin/restore') {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const { files } = await parseMultipart(req, 100 * 1024 * 1024);
+        const f = files.backup;
+        if (!f || f.size < 100) return sendJson(res, 400, { error: 'Zaxira fayl tanlanmagan.' });
+        if (!f.buffer.subarray(0, 15).toString('ascii').includes('SQLite format 3')) {
+          return sendJson(res, 400, { error: 'Faqat haqiqiy SQLite (.sqlite) zaxira faylini yuklang.' });
+        }
+        const tmpRestore = path.join(config.BACKUPS_DIR, `restore-${Date.now()}.sqlite`);
+        fs.writeFileSync(tmpRestore, f.buffer, { mode: 0o600 });
+        try {
+          const { DatabaseSync } = require('node:sqlite');
+          const srcDb = new DatabaseSync(tmpRestore, { readOnly: true });
+          const tables = ['partners', 'users', 'offers', 'used_books', 'reports', 'pdf_uploads', 'orders', 'order_history', 'partner_applications', 'ebooks', 'ebook_chapters', 'reading_progress', 'shelves', 'shelf_items', 'bookmarks', 'reading_sessions'];
+          db.exec('PRAGMA foreign_keys = OFF; BEGIN TRANSACTION;');
+          for (const t of tables) {
+            const hasSrc = srcDb.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(t);
+            if (!hasSrc) continue;
+            const srcRows = srcDb.prepare(`SELECT * FROM ${t}`).all();
+            db.exec(`DELETE FROM ${t};`);
+            if (srcRows.length) {
+              const dstCols = new Set(db.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name));
+              const cols = Object.keys(srcRows[0]).filter(c => dstCols.has(c));
+              const ins = db.prepare(`INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
+              for (const row of srcRows) ins.run(...cols.map(c => row[c]));
+            }
+          }
+          db.exec('COMMIT; PRAGMA foreign_keys = ON;');
+          srcDb.close();
+        } catch (err) {
+          try { db.exec('ROLLBACK; PRAGMA foreign_keys = ON;'); } catch {}
+          throw err;
+        } finally {
+          try { fs.unlinkSync(tmpRestore); } catch {}
+        }
+        ws.broadcast('offers_updated', listOffers());
+        ws.broadcast('used_updated', listUsedBooks(false));
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 200, { ok: true });
+      }
+
       // Moderator: hamkor arizasini tasdiqlash / rad etish
       if (method === 'POST' && pathname.match(/^\/api\/admin\/applications\/\d+\/review$/)) {
         const user = requireRole(req, res, ['admin']);
@@ -1355,6 +1404,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         let pdfPath = null;
+        const extPdfUrl = cleanText(fields.pdfUrl, 400);
         if (files.pdf && files.pdf.size > 0) {
           if (files.pdf.size > config.MAX_PDF_BYTES) {
             return sendJson(res, 413, { error: `PDF hajmi ${Math.round(config.MAX_PDF_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
@@ -1365,9 +1415,12 @@ const server = http.createServer(async (req, res) => {
           const pdfName = `eb_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.pdf`;
           fs.writeFileSync(path.join(config.EBOOK_DIR, pdfName), files.pdf.buffer, { mode: 0o600 });
           pdfPath = `/uploads/ebooks/${pdfName}`;
+        } else if (/^https?:\/\//i.test(extPdfUrl)) {
+          pdfPath = extPdfUrl;
         }
 
         let audioPath = null;
+        const extAudioUrl = cleanText(fields.audioUrl, 400);
         if (files.audio && files.audio.size > 0) {
           if (files.audio.size > config.MAX_AUDIO_BYTES) {
             return sendJson(res, 413, { error: `Audio hajmi ${Math.round(config.MAX_AUDIO_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
@@ -1379,6 +1432,8 @@ const server = http.createServer(async (req, res) => {
           const audioName = `au_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
           fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o600 });
           audioPath = `/uploads/audio/${audioName}`;
+        } else if (/^https?:\/\//i.test(extAudioUrl)) {
+          audioPath = extAudioUrl;
         }
 
         const id = `eb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1443,6 +1498,7 @@ const server = http.createServer(async (req, res) => {
         const textContent = cleanText(fields.textContent, 4000);
 
         let audioPath = null;
+        const extAudioUrl = cleanText(fields.audioUrl, 400);
         if (files.audio && files.audio.size > 0) {
           if (files.audio.size > config.MAX_AUDIO_BYTES) {
             return sendJson(res, 413, { error: `Audio hajmi ${Math.round(config.MAX_AUDIO_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
@@ -1454,6 +1510,8 @@ const server = http.createServer(async (req, res) => {
           const audioName = `ch_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
           fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o600 });
           audioPath = `/uploads/audio/${audioName}`;
+        } else if (/^https?:\/\//i.test(extAudioUrl)) {
+          audioPath = extAudioUrl;
         }
 
         const ins = db.prepare(`
@@ -1563,6 +1621,8 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+
+server.requestTimeout = 0;
 
 const ws = attachWebSocketServer(server, {
   verifyClientToken: (req, explicitToken) => {
