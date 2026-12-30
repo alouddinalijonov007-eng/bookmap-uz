@@ -239,11 +239,23 @@ function haversineKm(lat1, lng1, lat2, lng2) {
   return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10;
 }
 
+function signMediaToken(payload, ttlSeconds = 900) {
+  return signToken({ ...payload, scope: 'media' }, ttlSeconds);
+}
+
+function verifyMediaToken(token) {
+  const payload = verifyToken(token);
+  if (!payload || payload.scope !== 'media') return null;
+  return payload;
+}
+
 module.exports = {
   hashPassword,
   verifyPassword,
   signToken,
   verifyToken,
+  signMediaToken,
+  verifyMediaToken,
   extractToken,
   setAuthCookie,
   clearAuthCookie,

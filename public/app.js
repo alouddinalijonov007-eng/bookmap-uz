@@ -12,8 +12,9 @@ const state = {
   offers: [],
   usedBooks: [],
   ebooks: [],
-  stats: { partners: 0, students: 0, orders: 0, activeListings: 0, totalListings: 0, openReports: 0 },
-  cfg: { commissionRate: 5, defaultLat: 40.3842, defaultLng: 71.7843, aiMode: 'local', maxPdfMb: 25, maxImageMb: 5 },
+  profile: null,
+  stats: { partners: 0, students: 0, orders: 0, activeListings: 0, totalListings: 0, openReports: 0, pendingApps: 0 },
+  cfg: { commissionRate: 5, defaultLat: 40.3842, defaultLng: 71.7843, aiMode: 'local', maxPdfMb: 100, maxImageMb: 10 },
   userLat: null,
   userLng: null,
   mkt: 'store',
@@ -26,7 +27,8 @@ const state = {
   leafletLayer: null,
   ws: null,
   wsRetry: null,
-  deferredInstall: null
+  deferredInstall: null,
+  reader: { ebook: null, fontSize: 15, pdfUrl: null, chapters: [] }
 };
 
 /* ---------- Yordamchi funksiyalar ---------- */
@@ -52,20 +54,11 @@ async function api(path, opts = {}) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
-  const res = await fetch(path, {
-    ...opts,
-    headers,
-    body,
-    credentials: 'same-origin'
-  });
+  const res = await fetch(path, { ...opts, headers, body, credentials: 'same-origin' });
   let data = null;
   const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    data = await res.json();
-  }
-  if (!res.ok) {
-    throw new Error(data?.error || `Server xatoligi (${res.status})`);
-  }
+  if (ct.includes('application/json')) data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Server xatoligi (${res.status})`);
   return data;
 }
 
@@ -91,7 +84,68 @@ function timeAgoUz(iso) {
   return `${Math.floor(sec / 86400)} kun oldin`;
 }
 
-/* ---------- Tab va modallar ---------- */
+/* ---------- Tungi / kunduzgi rejim ---------- */
+function applyTheme(t) {
+  if (t === 'dark' || t === 'light') {
+    document.documentElement.setAttribute('data-theme', t);
+    localStorage.setItem('bm_theme', t);
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+    localStorage.removeItem('bm_theme');
+  }
+  const cur = document.documentElement.getAttribute('data-theme');
+  $('themeBtn').textContent = cur === 'dark' ? 'Kunduzgi' : 'Tungi';
+}
+applyTheme(localStorage.getItem('bm_theme') || '');
+$('themeBtn').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+};
+
+/* ---------- Offlayn saqlash (IndexedDB) ---------- */
+const OfflineDB = {
+  open() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('bookmap-offline', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('books')) {
+          req.result.createObjectStore('books', { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async put(book) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readwrite');
+      tx.objectStore('books').put(book);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+  async getAll() {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readonly');
+      const req = tx.objectStore('books').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async remove(id) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readwrite');
+      tx.objectStore('books').delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+};
+
+/* ---------- Tablar va modallar ---------- */
 function showTab(name) {
   document.querySelectorAll('.panel').forEach(p => { p.hidden = p.id !== `tab-${name}`; });
   document.querySelectorAll('#tabs button').forEach(b => {
@@ -103,11 +157,11 @@ function showTab(name) {
     setTimeout(() => state.leafletMap.invalidateSize(), 120);
   }
   if (name === 'sell') renderSell();
+  if (name === 'profile') loadProfile();
   if (name === 'cabinet') renderCabinet();
   if (name === 'mod') loadModeratorDashboard();
-  if (name === 'about') renderAbout();
 }
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+document.querySelectorAll('#tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
 
 function openModal(id) {
   const m = $(id);
@@ -118,7 +172,7 @@ function openModal(id) {
 function closeModals() {
   document.querySelectorAll('.backdrop').forEach(m => m.classList.remove('open'));
 }
-document.querySelectorAll('[data-close]').forEach(b => b.onclick = closeModals);
+document.querySelectorAll('[data-close]').forEach(b => { b.onclick = closeModals; });
 document.querySelectorAll('.backdrop').forEach(m => m.addEventListener('click', e => { if (e.target === m) closeModals(); }));
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModals(); });
 
@@ -129,8 +183,8 @@ function initTelegramMiniApp() {
   try {
     tg.ready();
     tg.expand();
-    if (tg.colorScheme === 'dark') {
-      document.documentElement.setAttribute('data-theme', 'dark');
+    if (tg.colorScheme === 'dark' && !localStorage.getItem('bm_theme')) {
+      applyTheme('dark');
     }
     if (tg.initData && !state.user) {
       api('/api/auth/telegram-webapp', { method: 'POST', body: { initData: tg.initData } })
@@ -163,8 +217,7 @@ function initPwa() {
 
 function setupTelegramWidget() {
   const slot = $('tgWidgetSlot');
-  if (!slot || !state.cfg.telegramBotUsername) return;
-  if (slot.dataset.loaded === '1') return;
+  if (!slot || !state.cfg.telegramBotUsername || slot.dataset.loaded === '1') return;
   slot.dataset.loaded = '1';
   window.onTelegramAuth = async user => {
     try {
@@ -172,9 +225,7 @@ function setupTelegramWidget() {
       setSession(data.token, data.user);
       closeModals();
       toast(`Telegram orqali kirdingiz: ${data.user.name}`);
-    } catch (err) {
-      toast(err.message);
-    }
+    } catch (err) { toast(err.message); }
   };
   const s = document.createElement('script');
   s.async = true;
@@ -187,11 +238,9 @@ function setupTelegramWidget() {
   slot.appendChild(s);
 }
 
-/* ---------- WebSocket (Real vaqt yangilanishlar) ---------- */
+/* ---------- WebSocket ---------- */
 function connectWebSocket() {
-  if (state.ws) {
-    try { state.ws.close(); } catch {}
-  }
+  if (state.ws) try { state.ws.close(); } catch {}
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const tok = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
   const ws = new WebSocket(`${proto}//${location.host}/ws${tok}`);
@@ -201,7 +250,6 @@ function connectWebSocket() {
     $('liveDot').classList.toggle('on', on);
     $('liveText').textContent = label;
   };
-
   ws.onopen = () => setLive(true, 'Jonli');
   ws.onclose = () => {
     setLive(false, 'Qayta ulanmoqda');
@@ -212,9 +260,7 @@ function connectWebSocket() {
   ws.onmessage = ev => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.event === 'offers_updated') {
-        refreshOffersAndPartners();
-      } else if (msg.event === 'partners_updated') {
+      if (msg.event === 'offers_updated' || msg.event === 'partners_updated') {
         refreshOffersAndPartners();
       } else if (msg.event === 'used_updated') {
         state.usedBooks = msg.data || [];
@@ -229,7 +275,6 @@ function connectWebSocket() {
       } else if (msg.event === 'stats_updated') {
         state.stats = msg.data || state.stats;
         renderHero();
-        if (!$('tab-about').hidden) renderAbout();
       } else if (msg.event === 'order_created') {
         toast(`Yangi buyurtma tushdi: #BM-${msg.data.orderNo}`);
         if (!$('tab-cabinet').hidden) renderCabinet();
@@ -238,6 +283,7 @@ function connectWebSocket() {
         toast(`Buyurtma #BM-${msg.data.no} holati: ${msg.data.status}`);
         if (!$('tab-cabinet').hidden) renderCabinet();
         if (!$('tab-sell').hidden) renderSell();
+        if (!$('tab-profile').hidden) loadProfile();
       }
     } catch {}
   };
@@ -252,6 +298,7 @@ async function refreshOffersAndPartners() {
     renderBooks();
     renderPrint();
     renderMap();
+    renderEbooks();
     if (!$('tab-cabinet').hidden && state.user && (state.user.role === 'partner' || state.user.role === 'admin')) {
       renderCabinet();
     }
@@ -269,6 +316,8 @@ function setSession(token, user) {
   renderBooks();
   renderCabinet();
   renderEbooks();
+  if (user) loadProfile(true);
+  else state.profile = null;
   connectWebSocket();
 }
 
@@ -277,11 +326,7 @@ function renderUser() {
   $('modTabBtn').hidden = !(u && u.role === 'admin');
   if (!u) {
     $('userBox').innerHTML = `<button class="btn gold sm" id="openAuthBtn">Kirish / Ro‘yxatdan o‘tish</button>`;
-    $('openAuthBtn').onclick = () => {
-      setAuthMode('login');
-      openModal('mAuth');
-      setupTelegramWidget();
-    };
+    $('openAuthBtn').onclick = () => { setAuthMode('login'); openModal('mAuth'); setupTelegramWidget(); };
     return;
   }
   const roleLabel = u.role === 'admin' ? 'Moderator' : u.role === 'partner' ? 'Hamkor' : `bepul: ${u.trialDays} kun`;
@@ -305,7 +350,7 @@ function setAuthMode(mode) {
   $('regForm').hidden = mode !== 'reg';
   $('mAuthT').textContent = mode === 'login' ? 'Hisobga kirish' : 'Talaba ro‘yxatdan o‘tishi';
 }
-document.querySelectorAll('#authSeg button').forEach(b => b.onclick = () => setAuthMode(b.dataset.amode));
+document.querySelectorAll('#authSeg button').forEach(b => { b.onclick = () => setAuthMode(b.dataset.amode); });
 
 $('loginForm').onsubmit = async e => {
   e.preventDefault();
@@ -320,9 +365,7 @@ $('loginForm').onsubmit = async e => {
     toast(`Xush kelibsiz, ${data.user.name}!`);
     if (data.user.role === 'partner') showTab('cabinet');
     if (data.user.role === 'admin') showTab('mod');
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch (err) { toast(err.message); }
 };
 
 $('regForm').onsubmit = async e => {
@@ -330,20 +373,13 @@ $('regForm').onsubmit = async e => {
   try {
     const data = await api('/api/auth/register', {
       method: 'POST',
-      body: {
-        name: $('rName').value.trim(),
-        tg: $('rTg').value.trim(),
-        password: $('rPass').value,
-        university: $('rUni').value
-      }
+      body: { name: $('rName').value.trim(), tg: $('rTg').value.trim(), password: $('rPass').value, university: $('rUni').value }
     });
     setSession(data.token, data.user);
     e.target.reset();
     closeModals();
     toast('Ro‘yxatdan o‘tdingiz! Pilot davrida hammasi bepul.');
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch (err) { toast(err.message); }
 };
 
 /* ---------- Hero ---------- */
@@ -360,7 +396,6 @@ function renderHero() {
 function renderMap() {
   const box = $('mapBox');
   if (typeof window.L === 'undefined') {
-    // Agar Leaflet yuklanmasa (oflayn holat), manzillar ro'yxatini ko'rsatamiz
     box.innerHTML = `<div class="map-fallback">` + state.partners.map(p => `
       <div class="item" style="margin:0;padding:9px 11px">
         <div class="main">
@@ -377,10 +412,7 @@ function renderMap() {
   if (!state.leafletMap) {
     box.innerHTML = '';
     state.leafletMap = L.map(box).setView([centerLat, centerLng], 13);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
-    }).addTo(state.leafletMap);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(state.leafletMap);
     state.leafletLayer = L.layerGroup().addTo(state.leafletMap);
   } else {
     state.leafletLayer.clearLayers();
@@ -394,28 +426,18 @@ function renderMap() {
   }
 
   state.partners.forEach(p => {
-    const icon = L.divIcon({
-      className: '',
-      html: `<div class="bm-pin ${p.kind}">${esc(p.name)}</div>`,
-      iconAnchor: [40, 12]
-    });
+    const icon = L.divIcon({ className: '', html: `<div class="bm-pin ${p.kind}">${esc(p.name)}</div>`, iconAnchor: [40, 12] });
     const extra = p.kind === 'print' ? `<br>1 bet: ${fmt(p.perPage)} · ${p.hours} soat` : '';
-    L.marker([p.lat, p.lng], { icon })
-      .addTo(state.leafletLayer)
+    L.marker([p.lat, p.lng], { icon }).addTo(state.leafletLayer)
       .bindPopup(`<b>${esc(p.name)}</b><br>${esc(p.address || p.place)}<br>Masofa: <b>${p.dist} km</b>${extra}`);
     bounds.push([p.lat, p.lng]);
   });
 
-  if (bounds.length) {
-    state.leafletMap.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
-  }
+  if (bounds.length) state.leafletMap.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
 }
 
 $('geoBtn').onclick = () => {
-  if (!navigator.geolocation) {
-    toast('Brauzeringiz joylashuvni aniqlashni qo‘llab-quvvatlamaydi.');
-    return;
-  }
+  if (!navigator.geolocation) { toast('Brauzeringiz joylashuvni qo‘llab-quvvatlamaydi.'); return; }
   $('geoStatus').textContent = 'Joylashuvingiz aniqlanmoqda…';
   navigator.geolocation.getCurrentPosition(
     async pos => {
@@ -441,25 +463,26 @@ function setMkt(m) {
     : '<option value="price">Eng arzon</option><option value="new">Eng yangi</option>';
   renderBooks();
 }
-document.querySelectorAll('#mktSeg button').forEach(b => b.onclick = () => setMkt(b.dataset.mkt));
+document.querySelectorAll('#mktSeg button').forEach(b => { b.onclick = () => setMkt(b.dataset.mkt); });
 $('bookQ').addEventListener('input', renderBooks);
 $('bookSort').addEventListener('change', renderBooks);
 
 function renderBooks() {
-  const activeUsed = state.usedBooks.filter(u => u.status === 'active');
+  const visibleUsed = state.usedBooks.filter(u => u.status === 'active' || u.status === 'reserved');
   document.querySelectorAll('#mktSeg button').forEach(b => {
     b.classList.toggle('on', b.dataset.mkt === state.mkt);
-    if (b.dataset.mkt === 'used') b.textContent = `Foydalanuvchilardan (${activeUsed.length})`;
+    if (b.dataset.mkt === 'used') b.textContent = `Foydalanuvchilardan (${visibleUsed.length})`;
   });
 
   const q = $('bookQ').value.trim().toLowerCase();
   const sort = $('bookSort').value;
 
   if (state.mkt === 'used') {
-    const list = activeUsed.filter(u => !q || u.title.toLowerCase().includes(q) || u.author.toLowerCase().includes(q));
+    const list = visibleUsed.filter(u => !q || u.title.toLowerCase().includes(q) || u.author.toLowerCase().includes(q));
     list.sort((a, b) => sort === 'price' ? a.price - b.price : b.id - a.id);
     $('booksList').innerHTML = list.length ? list.map(u => {
       const mine = state.user && u.sellerId === state.user.id;
+      const isReserved = u.status === 'reserved';
       const disc = Math.round((1 - u.price / u.orig) * 100);
       const imgHtml = u.imagePath ? `<img class="thumb" src="${esc(u.imagePath)}" alt="${esc(u.title)}" loading="lazy">` : '';
       return `
@@ -468,7 +491,7 @@ function renderBooks() {
           <div class="main">
             <div class="title">${esc(u.title)} <small>${esc(u.author)}</small></div>
             <div class="meta">
-              <span class="tag warn">Ishlatilgan</span>
+              <span class="tag ${isReserved ? 'out' : 'warn'}">${isReserved ? '24 soat band' : 'Ishlatilgan'}</span>
               <span>Holati: ${esc(u.cond)}</span>
               <span>Joyi: ${esc(u.place)}</span>
               <span>Sotuvchi: ${esc(u.seller)}</span>
@@ -479,7 +502,8 @@ function renderBooks() {
             <div class="small"><s>${fmt(u.orig)}</s> · −${disc}%</div>
             <div class="row" style="justify-content:flex-end;margin-top:6px">
               <button class="btn line sm" data-report="${u.id}">Shikoyat</button>
-              <button class="btn blue sm" data-used="${u.id}" ${mine ? 'disabled' : ''}>${mine ? 'Sizniki' : 'Sotib olish'}</button>
+              <button class="btn line sm" data-used="${u.id}" data-uact="reserve" ${mine || isReserved ? 'disabled' : ''}>Band qilish</button>
+              <button class="btn blue sm" data-used="${u.id}" data-uact="buy" ${mine || isReserved ? 'disabled' : ''}>${mine ? 'Sizniki' : (isReserved ? 'Band' : 'Sotib olish')}</button>
             </div>
           </div>
         </div>`;
@@ -488,10 +512,12 @@ function renderBooks() {
     $('booksList').querySelectorAll('[data-used]').forEach(b => b.onclick = () => {
       const u = state.usedBooks.find(x => x.id == b.dataset.used);
       if (!u) return;
+      const act = b.dataset.uact === 'reserve' ? 'reserve' : 'buy';
       openOrder({
         kind: 'used',
         usedBookId: u.id,
-        item: `${u.title} (ishlatilgan, 1 dona)`,
+        action: act,
+        item: `${u.title} (ishlatilgan, 1 dona${act === 'reserve' ? ', 24 soat band' : ''})`,
         partnerLabel: `Sotuvchi: ${u.seller} (${u.place})`,
         amount: u.price
       });
@@ -543,7 +569,7 @@ function renderBooks() {
   });
 }
 
-/* ---------- Shikoyat yuborish ---------- */
+/* ---------- Shikoyat ---------- */
 $('reportForm').onsubmit = async e => {
   e.preventDefault();
   if (!state.reportTarget) return;
@@ -555,16 +581,14 @@ $('reportForm').onsubmit = async e => {
     state.reportTarget = null;
     closeModals();
     toast('Shikoyat moderatorga yuborildi. Rahmat!');
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch (err) { toast(err.message); }
 };
 
 /* ---------- Kitob sotish ---------- */
 $('sImg').onchange = e => {
   const f = e.target.files[0];
   const img = $('sImgPreview');
-  if (!f) { img.hidden = true; return; }
+  if (!f) { img.removeAttribute('src'); img.hidden = true; return; }
   img.src = URL.createObjectURL(f);
   img.hidden = false;
 };
@@ -600,13 +624,31 @@ async function renderSell() {
           <div class="title">${esc(u.title)}</div>
           <div class="meta">
             <span>${fmt(u.price)} <s>${fmt(u.orig)}</s></span>
-            <span class="tag ${u.status === 'active' ? '' : 'out'}">${u.status === 'active' ? 'Sotuvda' : u.status === 'sold' ? 'Sotilgan' : 'O‘chirilgan'}</span>
+            <span class="tag ${u.status === 'active' ? '' : (u.status === 'reserved' ? 'warn' : 'out')}">${u.status === 'active' ? 'Sotuvda' : u.status === 'reserved' ? 'Band qilingan' : u.status === 'sold' ? 'Sotilgan' : 'O‘chirilgan'}</span>
           </div>
         </div>
-        ${u.status === 'active' ? `<button class="btn line sm" data-del="${u.id}">O‘chirish</button>` : ''}
+        ${u.status === 'active' ? `
+          <div class="row">
+            <button class="btn line sm" data-edit-used="${u.id}">Tahrirlash</button>
+            <button class="btn danger sm" data-del="${u.id}">O‘chirish</button>
+          </div>` : ''}
       </div>`).join('') : '<p class="small">Hali e’lon joylamagansiz.</p>';
 
+    $('myList').querySelectorAll('[data-edit-used]').forEach(b => b.onclick = () => {
+      const u = data.myListings.find(x => x.id == b.dataset.editUsed);
+      if (!u) return;
+      $('euId').value = u.id;
+      $('euTitle').value = u.title;
+      $('euAuthor').value = u.author;
+      $('euOrig').value = u.orig;
+      $('euPrice').value = u.price;
+      $('euCond').value = u.cond;
+      $('euPlace').value = u.place;
+      openModal('mEditUsed');
+    });
+
     $('myList').querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Haqiqatan ham ushbu e’lonni o‘chirmoqchimisiz?')) return;
       try {
         const res = await api(`/api/used-books/${b.dataset.del}`, { method: 'DELETE' });
         state.usedBooks = res.usedBooks;
@@ -633,21 +675,64 @@ async function renderSell() {
       } catch (err) { toast(err.message); }
     });
 
-    $('myPurchases').innerHTML = data.myPurchases.length ? data.myPurchases.map(o => `
-      <div class="item">
-        <div class="main">
-          <div class="title">#BM-${o.no} <small>${esc(o.item)}</small></div>
-          <div class="meta">
-            <span>${fmt(o.amount)}</span>
-            <span class="tag ${o.status === 'Tayyor' || o.status === 'Topshirildi' ? '' : 'warn'}">${esc(o.status)}</span>
-          </div>
-        </div>
-        ${o.pdfUploadId ? `<a class="btn line sm" href="/api/orders/${o.id}/pdf">PDF</a>` : ''}
-      </div>`).join('') : '<p class="small">Hozircha buyurtmalaringiz yo‘q.</p>';
-  } catch (err) {
-    toast(err.message);
-  }
+    $('myPurchases').innerHTML = renderPurchasesHtml(data.myPurchases);
+    bindPurchaseActions($('myPurchases'));
+  } catch (err) { toast(err.message); }
 }
+
+function renderPurchasesHtml(list) {
+  if (!list || !list.length) return '<p class="small">Hozircha buyurtmalaringiz yo‘q.</p>';
+  return list.map(o => `
+    <div class="item">
+      <div class="main">
+        <div class="title">#BM-${o.no} <small>${esc(o.item)}</small></div>
+        <div class="meta">
+          <span>${fmt(o.amount)}</span>
+          <span class="tag ${o.status === 'Tayyor' || o.status === 'Topshirildi' ? '' : (o.status === 'Bekor qilindi' ? 'out' : 'warn')}">${esc(o.status)}</span>
+        </div>
+        ${o.history && o.history.length ? `<div class="small" style="margin-top:4px">Tarix: ${o.history.map(h => esc(h.status)).join(' → ')}</div>` : ''}
+      </div>
+      <div class="row">
+        ${o.pdfUploadId ? `<a class="btn line sm" href="/api/orders/${o.id}/pdf">Fayl</a>` : ''}
+        ${o.status === 'Yangi buyurtma' ? `<button class="btn danger sm" data-cancel-ord="${o.id}">Bekor qilish</button>` : ''}
+      </div>
+    </div>`).join('');
+}
+
+function bindPurchaseActions(container) {
+  container.querySelectorAll('[data-cancel-ord]').forEach(b => b.onclick = async () => {
+    if (!confirm('Buyurtmani bekor qilasizmi?')) return;
+    try {
+      await api(`/api/orders/${b.dataset.cancelOrd}/cancel`, { method: 'POST' });
+      toast('Buyurtma bekor qilindi.');
+      renderSell();
+      if (!$('tab-profile').hidden) loadProfile();
+      refreshOffersAndPartners();
+    } catch (err) { toast(err.message); }
+  });
+}
+
+$('editUsedForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const res = await api(`/api/used-books/${$('euId').value}`, {
+      method: 'PATCH',
+      body: {
+        title: $('euTitle').value.trim(),
+        author: $('euAuthor').value.trim(),
+        orig: +$('euOrig').value,
+        price: +$('euPrice').value,
+        cond: $('euCond').value,
+        place: $('euPlace').value.trim()
+      }
+    });
+    state.usedBooks = res.usedBooks;
+    closeModals();
+    renderSell();
+    renderBooks();
+    toast('E’lon yangilandi!');
+  } catch (err) { toast(err.message); }
+};
 
 $('sellForm').onsubmit = async e => {
   e.preventDefault();
@@ -667,34 +752,37 @@ $('sellForm').onsubmit = async e => {
     const res = await api('/api/used-books', { method: 'POST', body: fd });
     state.usedBooks = res.usedBooks;
     e.target.reset();
+    $('sImgPreview').removeAttribute('src');
     $('sImgPreview').hidden = true;
     sellHint();
     renderSell();
     renderBooks();
     toast('E’lon bazaga saqlandi va “Kitoblar” bo‘limida ko‘rinadi.');
-  } catch (err) {
-    toast(err.message);
-  } finally {
-    btn.disabled = false;
-  }
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
 };
 
-/* ---------- PDF Print ---------- */
-function printCalc(pages, isColor, bindKey) {
+/* ---------- Chop etish (Print) ---------- */
+function printCalc(pages, copies, isColor, duplex, bindKey) {
   const bindPrice = bindKey === 'hard' ? 25000 : bindKey === 'spiral' ? 5000 : 0;
   const mult = isColor ? 4 : 1;
-  return state.partners.filter(p => p.kind === 'print').map(p => ({
-    ...p,
-    total: Math.round(pages * p.perPage * mult + bindPrice)
-  }));
+  const duplexFactor = duplex ? 0.85 : 1;
+  return state.partners.filter(p => p.kind === 'print').map(p => {
+    const perCopy = Math.round(pages * p.perPage * mult * duplexFactor + bindPrice);
+    return { ...p, total: perCopy * copies };
+  });
 }
 
 function renderPrint() {
   const pages = Math.max(1, parseInt($('pages').value, 10) || 1);
+  const copies = Math.max(1, parseInt($('pcopies').value, 10) || 1);
   const isColor = $('ptype').value === '1';
+  const duplex = $('pduplex').value === '1';
   const bindKey = $('pbind').value;
+  const pageRange = $('prange').value.trim() || 'Hammasi';
   const sort = $('psort').value;
-  const list = printCalc(pages, isColor, bindKey);
+  const list = printCalc(pages, copies, isColor, duplex, bindKey);
+
   if (!list.length) {
     $('saving').textContent = 'Hozircha bosmaxonalar mavjud emas.';
     $('printList').innerHTML = '';
@@ -702,7 +790,7 @@ function renderPrint() {
   }
   const mx = Math.max(...list.map(x => x.total));
   const mn = Math.min(...list.map(x => x.total));
-  $('saving').textContent = `${pages} betlik buyurtmada eng arzon va eng qimmat bosmaxona farqi: ${fmt(mx - mn)}. Shuncha tejaysiz.`;
+  $('saving').textContent = `${pages} bet × ${copies} nusxa buyurtmada eng arzon va eng qimmat bosmaxona farqi: ${fmt(mx - mn)}. Shuncha tejaysiz.`;
   list.sort((a, b) => sort === 'price' ? a.total - b.total : sort === 'dist' ? a.dist - b.dist : a.hours - b.hours);
 
   $('printList').innerHTML = list.map(p => `
@@ -728,28 +816,29 @@ function renderPrint() {
       kind: 'print',
       partnerId: b.dataset.shop,
       pages,
+      copies,
       isColor,
+      duplex,
+      pageRange,
       binding: bindKey,
       pdfUploadId: state.uploadedPdf?.uploadId || null,
-      item: `${pages} bet, A4 ${isColor ? 'rangli' : 'qora-oq'}, ${bindLabel}` + (state.uploadedPdf ? ` (${state.uploadedPdf.originalName})` : ''),
+      item: `${pages} bet × ${copies} nusxa, A4 ${isColor ? 'rangli' : 'qora-oq'}, ${duplex ? '2 tomonlama' : '1 tomonlama'}, ${bindLabel}` +
+        (pageRange !== 'Hammasi' ? ` [${pageRange}]` : '') +
+        (state.uploadedPdf ? ` (${state.uploadedPdf.originalName})` : ''),
       partnerLabel: `${p.name} (${p.place})`,
       amount: Number(b.dataset.total)
     });
   });
 }
-['pages', 'ptype', 'pbind', 'psort'].forEach(id => $(id).addEventListener('input', renderPrint));
+['pages', 'pcopies', 'ptype', 'pduplex', 'pbind', 'psort'].forEach(id => $(id).addEventListener('input', renderPrint));
 
 $('pdfFile').onchange = async e => {
   const file = e.target.files[0];
   const st = $('pdfStatus');
-  if (!file) {
-    state.uploadedPdf = null;
-    st.hidden = true;
-    return;
-  }
+  if (!file) { state.uploadedPdf = null; st.hidden = true; return; }
   st.hidden = false;
   st.className = 'banner warn';
-  st.textContent = 'PDF serverga yuklanmoqda va betlari sanalmoqda…';
+  st.textContent = 'Fayl serverga yuklanmoqda va betlari sanalmoqda…';
   try {
     const fd = new FormData();
     fd.append('file', file);
@@ -759,10 +848,10 @@ $('pdfFile').onchange = async e => {
     st.className = 'banner';
     const mb = (data.sizeBytes / 1024 / 1024).toFixed(2);
     st.textContent = data.autoDetected
-      ? `Yuklandi: ${data.originalName} (${mb} MB). Avtomatik aniqlandi: ${data.pages} bet.`
-      : `Yuklandi: ${data.originalName} (${mb} MB). Betlar sonini aniq o‘qib bo‘lmadi — iltimos tekshirib kiriting.`;
+      ? `Yuklandi: ${data.originalName} (${mb} MB). Avtomatik aniqlandi: ${data.pages} bet/slayd.`
+      : `Yuklandi: ${data.originalName} (${mb} MB). Betlar sonini tekshirib kiriting.`;
     renderPrint();
-    toast('PDF muvaffaqiyatli yuklandi!');
+    toast(`Fayl yuklandi! (${data.pages} bet)`);
   } catch (err) {
     state.uploadedPdf = null;
     st.className = 'banner err';
@@ -785,16 +874,10 @@ $('orderOk').onclick = async () => {
   if (!o) return;
   const customerName = $('custName').value.trim();
   const customerTg = $('custTg').value.trim();
-  if (!customerName || !customerTg) {
-    toast('Ism va Telegram username’ni kiriting.');
-    return;
-  }
+  if (!customerName || !customerTg) { toast('Ism va Telegram username’ni kiriting.'); return; }
   $('orderOk').disabled = true;
   try {
-    const res = await api('/api/orders', {
-      method: 'POST',
-      body: { ...o, customerName, customerTg }
-    });
+    const res = await api('/api/orders', { method: 'POST', body: { ...o, customerName, customerTg } });
     state.pendingOrder = null;
     closeModals();
     toast(`Buyurtma #BM-${res.order.no} qabul qilindi!`);
@@ -807,120 +890,407 @@ $('orderOk').onclick = async () => {
     const usedRes = await api('/api/used-books');
     state.usedBooks = usedRes.usedBooks;
     renderBooks();
-  } catch (err) {
-    toast(err.message);
-  } finally {
-    $('orderOk').disabled = false;
-  }
+  } catch (err) { toast(err.message); }
+  finally { $('orderOk').disabled = false; }
 };
 
-/* ---------- E-kitob va audio ---------- */
-const pl = { cur: null, sec: 0, total: 0, playing: false, timer: null, audio: new Audio() };
+/* ---------- E-kitob va audio (Boblar, Pleyer, O'quvchi, Offlayn, BookMap bog'lanishlari) ---------- */
+const pl = { cur: null, chapters: [], chIndex: 0, sec: 0, total: 0, playing: false, timer: null, audio: new Audio(), sleepTimer: null, lastSavedSec: 0 };
 const mmss = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 
 pl.audio.addEventListener('timeupdate', () => {
-  if (!pl.cur || !pl.cur.audioPath) return;
+  if (!pl.cur) return;
   pl.sec = pl.audio.currentTime || 0;
   pl.total = Number.isFinite(pl.audio.duration) && pl.audio.duration > 0 ? pl.audio.duration : pl.total;
   drawPlayer();
+  if (state.user && Math.abs(pl.sec - pl.lastSavedSec) >= 15) {
+    pl.lastSavedSec = pl.sec;
+    saveReadingProgress(pl.cur.id, {
+      chapterId: pl.chapters[pl.chIndex]?.id || null,
+      audioSec: Math.floor(pl.sec),
+      minutesSpent: 1
+    });
+  }
 });
+
 pl.audio.addEventListener('ended', () => {
-  pl.playing = false;
-  drawPlayer();
+  if (pl.chIndex + 1 < pl.chapters.length) {
+    playChapter(pl.chIndex + 1);
+    toast(`Keyingi bob boshlandi: ${pl.chapters[pl.chIndex].title}`);
+  } else {
+    pl.playing = false;
+    drawPlayer();
+    if (state.user && pl.cur) {
+      saveReadingProgress(pl.cur.id, { chapterId: pl.chapters[pl.chIndex]?.id || null, audioSec: Math.floor(pl.sec), completed: true });
+    }
+  }
 });
+
+$('plSpeed').onchange = () => {
+  pl.audio.playbackRate = parseFloat($('plSpeed').value) || 1;
+};
+
+$('plSleep').onchange = () => {
+  clearTimeout(pl.sleepTimer);
+  const mins = parseInt($('plSleep').value, 10) || 0;
+  if (mins > 0) {
+    pl.sleepTimer = setTimeout(() => {
+      if (pl.playing) togglePlay();
+      $('plSleep').value = '0';
+      toast('Uyqu taymeri tugadi — audio to‘xtatildi.');
+    }, mins * 60_000);
+    toast(`Uyqu taymeri: ${mins} daqiqaga qo‘yildi.`);
+  }
+};
+
+function updateMediaSession() {
+  if (!('mediaSession' in navigator) || !pl.cur) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: pl.chapters[pl.chIndex]?.title || pl.cur.title,
+      artist: pl.cur.author || 'BookMap',
+      album: pl.cur.title
+    });
+    navigator.mediaSession.setActionHandler('play', () => { if (!pl.playing) togglePlay(); });
+    navigator.mediaSession.setActionHandler('pause', () => { if (pl.playing) togglePlay(); });
+    navigator.mediaSession.setActionHandler('previoustrack', () => { if (pl.chIndex > 0) playChapter(pl.chIndex - 1); });
+    navigator.mediaSession.setActionHandler('nexttrack', () => { if (pl.chIndex + 1 < pl.chapters.length) playChapter(pl.chIndex + 1); });
+  } catch {}
+}
+
+function saveReadingProgress(ebookId, payload) {
+  if (!state.user) return;
+  api(`/api/ebooks/${encodeURIComponent(ebookId)}/progress`, { method: 'POST', body: payload }).catch(() => {});
+}
+
+function findPaperStoreOffer(title) {
+  const q = String(title || '').toLowerCase().trim();
+  if (!q) return null;
+  const words = q.split(/\s+/).filter(w => w.length > 3);
+  return state.offers.find(o => o.stock > 0 && (o.title.toLowerCase().includes(q) || words.some(w => o.title.toLowerCase().includes(w)))) || null;
+}
+
+$('ebSearch').addEventListener('input', renderEbooks);
 
 function renderEbooks() {
   const ebooks = state.ebooks;
   const cats = [
     ['all', 'Hammasi', ebooks.length],
+    ['top', 'Top', ebooks.length],
     ['adabiy', 'Adabiy', ebooks.filter(e => e.cat === 'adabiy').length],
     ['ilmiy', 'Ilmiy', ebooks.filter(e => e.cat === 'ilmiy').length]
   ];
   $('catSeg').innerHTML = cats.map(([k, l, c]) => `<button type="button" data-cat="${k}" class="${state.ebCat === k ? 'on' : ''}">${l} (${c})</button>`).join('');
-  $('catSeg').querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { state.ebCat = b.dataset.cat; renderEbooks(); });
+  $('catSeg').querySelectorAll('[data-cat]').forEach(b => { b.onclick = () => { state.ebCat = b.dataset.cat; renderEbooks(); }; });
 
-  const card = b => `
-    <div class="card" style="margin:0">
-      <div class="cover" style="background:${esc(b.color)}">${esc(b.title)}</div>
-      <div class="meta" style="margin-bottom:8px">
-        <span>${esc(b.tag)}</span>
-        <span>${b.audioPath ? 'Audio (MP3)' : `Audio: ${b.min} daq.`}</span>
-        ${b.pdfPath ? '<span class="tag">PDF bor</span>' : ''}
-      </div>
-      <div class="row">
-        <button class="btn line sm" data-read="${esc(b.id)}">Namuna o‘qish</button>
-        ${b.pdfPath ? `<a class="btn blue sm" href="${esc(b.pdfPath)}" target="_blank" rel="noopener">PDF ochish</a>` : ''}
-        <button class="btn sm" data-listen="${esc(b.id)}">Audio tinglash</button>
-      </div>
-      <p class="note">${b.pdfPath || b.audioPath ? 'Yuklangan haqiqiy fayl — darhol ochib o‘qing yoki tinglang.' : (state.user ? 'To‘liq kitob pilot davrida bepul bo‘ladi.' : 'To‘liq kitob uchun tizimga kiring.')}</p>
-    </div>`;
+  // Hozir o'qiyapman bloki
+  const progList = state.profile?.progress?.filter(p => !p.completed) || [];
+  if (state.user && progList.length) {
+    $('ebContinueBox').hidden = false;
+    $('ebContinueBox').innerHTML = `
+      <div class="card" style="margin:0;padding:12px">
+        <div class="small" style="font-weight:700;margin-bottom:6px;color:var(--ink)">Hozir o‘qiyapman</div>
+        <div class="row">${progList.slice(0, 4).map(p => `
+          <button type="button" class="btn line sm" data-cont-eb="${esc(p.ebookId)}">${esc(p.title)} (${p.pageNo}-bet)</button>`).join('')}
+        </div>
+      </div>`;
+    $('ebContinueBox').querySelectorAll('[data-cont-eb]').forEach(b => {
+      b.onclick = () => openReader(b.dataset.contEb);
+    });
+  } else {
+    $('ebContinueBox').hidden = true;
+  }
 
-  const sec = (k, l) => {
-    const list = ebooks.filter(e => e.cat === k);
-    return list.length ? `<h3 style="margin:6px 0 10px">${l}</h3><div class="grid3" style="margin-bottom:16px">${list.map(card).join('')}</div>` : '';
+  const q = $('ebSearch').value.trim().toLowerCase();
+  let filtered = ebooks.filter(e => !q || `${e.title} ${e.author} ${e.tag} ${e.description}`.toLowerCase().includes(q));
+  if (state.ebCat === 'top') {
+    filtered = [...filtered].sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
+  } else if (state.ebCat === 'adabiy' || state.ebCat === 'ilmiy') {
+    filtered = filtered.filter(e => e.cat === state.ebCat);
+  }
+
+  const card = b => {
+    const coverStyle = b.coverPath
+      ? `background-image:url('${esc(b.coverPath)}');background-color:${esc(b.color)}`
+      : `background:${esc(b.color)}`;
+    const paper = findPaperStoreOffer(b.title);
+    const chCount = b.chapters ? b.chapters.length : 0;
+    return `
+      <div class="card" style="margin:0">
+        <div class="cover" style="${coverStyle}"><span>${esc(b.title)}</span></div>
+        <div class="meta" style="margin-bottom:8px">
+          ${b.author ? `<span>${esc(b.author)}</span>` : ''}
+          <span>${esc(b.tag)}</span>
+          <span>${b.hasAudio ? `${chCount ? chCount + ' bob · ' : ''}${b.min} daq.` : `${b.min} daq.`}</span>
+          ${b.hasPdf ? '<span class="tag">PDF</span>' : ''}
+        </div>
+        ${b.description ? `<p class="small" style="margin:0 0 8px">${esc(b.description)}</p>` : ''}
+        <div class="row">
+          <button class="btn line sm" data-read="${esc(b.id)}">O‘qish</button>
+          <button class="btn sm" data-listen="${esc(b.id)}">Tinglash</button>
+          <button class="btn line sm" data-offline="${esc(b.id)}" title="Offlayn saqlash">Offlayn</button>
+        </div>
+        ${paper ? `<div style="margin-top:8px"><button type="button" class="btn blue sm" data-paper="${paper.id}">Qog‘oz nusxasi: ${fmt(paper.price)}</button></div>` : ''}
+      </div>`;
   };
-  $('ebookGrid').innerHTML = (state.ebCat !== 'ilmiy' ? sec('adabiy', 'Adabiy kitoblar') : '') + (state.ebCat !== 'adabiy' ? sec('ilmiy', 'Ilmiy kitoblar') : '');
-  $('ebookGrid').querySelectorAll('[data-read]').forEach(x => x.onclick = () => {
-    const b = ebooks.find(e => e.id === x.dataset.read);
-    $('mReadT').textContent = b.title;
-    $('mReadB').innerHTML = b.text.map(p => `<p>${esc(p)}</p>`).join('') +
-      (b.pdfPath ? `<p><a class="btn blue sm" href="${esc(b.pdfPath)}" target="_blank" rel="noopener">To‘liq PDF ni ochish</a></p>` : '') +
-      `<p class="small">${b.pdfPath ? '' : (state.user ? 'Demo versiyada faqat namuna matn bor.' : 'To‘liq matn uchun ro‘yxatdan o‘ting.')}</p>`;
-    openModal('mRead');
+
+  if (state.ebCat === 'top') {
+    $('ebookGrid').innerHTML = filtered.length
+      ? `<h3 style="margin:6px 0 10px">Top kitoblar</h3><div class="grid3">${filtered.map(card).join('')}</div>`
+      : '<p class="small">Kitob topilmadi.</p>';
+  } else {
+    const sec = (k, l) => {
+      const list = filtered.filter(e => e.cat === k);
+      return list.length ? `<h3 style="margin:6px 0 10px">${l}</h3><div class="grid3" style="margin-bottom:16px">${list.map(card).join('')}</div>` : '';
+    };
+    $('ebookGrid').innerHTML = (sec('adabiy', 'Adabiy kitoblar') + sec('ilmiy', 'Ilmiy kitoblar')) || '<p class="small">Kitob topilmadi.</p>';
+  }
+
+  $('ebookGrid').querySelectorAll('[data-read]').forEach(x => { x.onclick = () => openReader(x.dataset.read); });
+  $('ebookGrid').querySelectorAll('[data-listen]').forEach(x => { x.onclick = () => loadTrack(x.dataset.listen); });
+  $('ebookGrid').querySelectorAll('[data-offline]').forEach(x => { x.onclick = () => saveBookOffline(x.dataset.offline); });
+  $('ebookGrid').querySelectorAll('[data-paper]').forEach(x => {
+    x.onclick = () => {
+      const o = state.offers.find(item => item.id == x.dataset.paper);
+      if (!o) return;
+      openOrder({
+        kind: 'book',
+        offerId: o.id,
+        action: 'Buyurtma',
+        item: `${o.title} (1 dona), Buyurtma`,
+        partnerLabel: `${o.storeName} (${o.storePlace})`,
+        amount: o.price
+      });
+    };
   });
-  $('ebookGrid').querySelectorAll('[data-listen]').forEach(x => x.onclick = () => loadTrack(x.dataset.listen));
 }
 
-function stopSpeech() { try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} }
-function loadTrack(id) {
+async function saveBookOffline(id) {
   const b = state.ebooks.find(e => e.id === id);
   if (!b) return;
+  try {
+    await OfflineDB.put({
+      id: b.id,
+      title: b.title,
+      author: b.author,
+      text: b.text,
+      chapters: b.chapters,
+      savedAt: new Date().toISOString()
+    });
+    toast(`“${b.title}” offlayn o‘qish uchun saqlandi!`);
+    if (!$('tab-profile').hidden) loadProfile();
+  } catch { toast('Offlayn saqlashda xatolik.'); }
+}
+
+/* ---------- E-kitob o'quvchi (Reader) ---------- */
+function renderReaderBody() {
+  const b = state.reader.ebook;
+  if (!b) return;
+  const q = $('rdSearch').value.trim();
+  const paragraphs = (b.text && b.text.length ? b.text : [b.description || 'Matn mavjud emas.']);
+  $('mReadB').style.fontSize = `${state.reader.fontSize}px`;
+  $('mReadB').innerHTML = paragraphs.map(p => {
+    let safe = esc(p);
+    if (q) {
+      const re = new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+      safe = safe.replace(re, '<mark>$1</mark>');
+    }
+    return `<p>${safe}</p>`;
+  }).join('');
+}
+
+$('rdFontMinus').onclick = () => { state.reader.fontSize = Math.max(12, state.reader.fontSize - 2); renderReaderBody(); };
+$('rdFontPlus').onclick = () => { state.reader.fontSize = Math.min(24, state.reader.fontSize + 2); renderReaderBody(); };
+$('rdSearch').addEventListener('input', renderReaderBody);
+
+$('rdBookmarkBtn').onclick = async () => {
+  if (!state.user) { toast('Xatcho‘p qo‘yish uchun tizimga kiring.'); return; }
+  const b = state.reader.ebook;
+  const note = prompt('Xatcho‘p izohi:', `${b.title} — eslatma`);
+  if (note === null) return;
+  try {
+    await api(`/api/ebooks/${encodeURIComponent(b.id)}/bookmarks`, { method: 'POST', body: { pageNo: 1, note } });
+    toast('Xatcho‘p saqlandi!');
+    loadProfile(true);
+  } catch (err) { toast(err.message); }
+};
+
+$('rdDoneBtn').onclick = async () => {
+  if (!state.user) { toast('Tizimga kiring.'); return; }
+  const b = state.reader.ebook;
+  await api(`/api/ebooks/${encodeURIComponent(b.id)}/progress`, { method: 'POST', body: { completed: true, minutesSpent: 5 } }).catch(() => {});
+  toast(`Tabriklaymiz! “${b.title}” o‘qilganlar ro‘yxatiga qo‘shildi.`);
+  loadProfile(true);
+};
+
+async function openReader(id) {
+  const b = state.ebooks.find(e => e.id === id);
+  if (!b) return;
+  state.reader.ebook = b;
+  state.reader.pdfUrl = null;
+  $('rdSearch').value = '';
+  $('mReadT').textContent = b.title;
+  const metaParts = [b.author, b.language, b.licenseHolder ? `Litsenziya: ${b.licenseHolder}` : ''].filter(Boolean);
+  $('mReadMeta').textContent = metaParts.join(' · ');
+  renderReaderBody();
+
+  let access = null;
+  if (state.user) {
+    try {
+      access = await api(`/api/ebooks/${encodeURIComponent(b.id)}/access`, { method: 'POST' });
+      saveReadingProgress(b.id, { pageNo: 1, minutesSpent: 1 });
+    } catch {}
+  }
+
+  $('mReadChapters').innerHTML = b.chapters && b.chapters.length
+    ? `<div class="small" style="font-weight:700;margin-bottom:6px">Boblar (${b.chapters.length}):</div>` +
+      `<div class="row">${b.chapters.map((c, idx) => `<button type="button" class="btn line sm" data-play-ch="${idx}">${c.chapterNo}. ${esc(c.title)}</button>`).join('')}</div>`
+    : '';
+  $('mReadChapters').querySelectorAll('[data-play-ch]').forEach(btn => {
+    btn.onclick = () => { closeModals(); loadTrack(b.id, +btn.dataset.playCh); };
+  });
+
+  const links = [];
+  if (b.hasPdf) {
+    if (access?.pdfUrl) {
+      links.push(`<a class="btn blue sm" href="${esc(access.pdfUrl)}" target="_blank" rel="noopener">To‘liq PDF ni ochish</a>`);
+    } else {
+      links.push(`<button type="button" class="btn blue sm" id="rdNeedLoginBtn">PDF uchun tizimga kiring</button>`);
+    }
+  }
+  const paper = findPaperStoreOffer(b.title);
+  if (paper) {
+    links.push(`<button type="button" class="btn line sm" id="rdPaperBtn">Qog‘oz nusxasi: ${fmt(paper.price)}</button>`);
+  }
+  links.push(`<button type="button" class="btn line sm" id="rdSellUsedBtn">Ishlatilgan kitob sifatida soting</button>`);
+  if (state.user && state.profile?.shelves?.length) {
+    links.push(`<select id="rdShelfSel" style="padding:5px 8px;font-size:12px"><option value="">+ Javonga qo‘shish…</option>${state.profile.shelves.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>`);
+  }
+  $('mReadLinks').innerHTML = links.join('');
+
+  if ($('rdNeedLoginBtn')) $('rdNeedLoginBtn').onclick = () => { closeModals(); openModal('mAuth'); };
+  if ($('rdPaperBtn')) $('rdPaperBtn').onclick = () => {
+    closeModals();
+    openOrder({ kind: 'book', offerId: paper.id, action: 'Buyurtma', item: `${paper.title} (1 dona), Buyurtma`, partnerLabel: `${paper.storeName} (${paper.storePlace})`, amount: paper.price });
+  };
+  if ($('rdSellUsedBtn')) $('rdSellUsedBtn').onclick = () => {
+    closeModals();
+    showTab('sell');
+    $('sTitle').value = b.title;
+    $('sAuthor').value = b.author || '';
+    toast('Forma kitob nomi bilan to‘ldirildi — narxni kiriting!');
+  };
+  if ($('rdShelfSel')) $('rdShelfSel').onchange = async e => {
+    const sid = e.target.value;
+    if (!sid) return;
+    const res = await api(`/api/shelves/${sid}/items`, { method: 'POST', body: { ebookId: b.id } });
+    toast(res.added ? 'Javonga qo‘shildi!' : 'Javondan olib tashlandi.');
+    loadProfile(true);
+    e.target.value = '';
+  };
+
+  openModal('mRead');
+}
+
+/* ---------- Audio pleyer (boblar + vaqtinchalik yopiq havola) ---------- */
+function stopSpeech() { try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} }
+
+async function loadTrack(id, startChIndex = 0) {
+  const b = state.ebooks.find(e => e.id === id);
+  if (!b) return;
+  if (!state.user && b.hasAudio) {
+    toast('Audio kitobni tinglash uchun tizimga kiring.');
+    openModal('mAuth');
+    return;
+  }
   clearInterval(pl.timer);
   stopSpeech();
   pl.audio.pause();
-  Object.assign(pl, { cur: b, sec: 0, total: b.min * 60, playing: false });
-  if (b.audioPath) {
-    pl.audio.src = b.audioPath;
-    pl.audio.currentTime = 0;
-  } else {
-    pl.audio.removeAttribute('src');
+
+  let chapters = [];
+  if (state.user) {
+    try {
+      const access = await api(`/api/ebooks/${encodeURIComponent(b.id)}/access`, { method: 'POST' });
+      if (access.chapters && access.chapters.length) {
+        chapters = access.chapters;
+      } else if (access.audioUrl) {
+        chapters = [{ id: null, chapterNo: 1, title: b.title, audioUrl: access.audioUrl, durationSec: b.min * 60 }];
+      }
+    } catch (err) { toast(err.message); return; }
   }
+
+  Object.assign(pl, { cur: b, chapters, chIndex: startChIndex, sec: 0, total: b.min * 60, playing: false, lastSavedSec: 0 });
   $('plTitle').textContent = b.title;
   $('plRange').disabled = false;
-  $('plRange').value = 0;
   $('plBtn').disabled = false;
-  drawPlayer();
-  togglePlay();
+  $('plPrevBtn').disabled = chapters.length <= 1;
+  $('plNextBtn').disabled = chapters.length <= 1;
+
+  if (chapters.length && chapters[startChIndex]?.audioUrl) {
+    playChapter(startChIndex);
+  } else {
+    $('plChapter').textContent = b.narrator ? `Diktor: ${b.narrator}` : '';
+    drawPlayer();
+    togglePlay();
+  }
 }
+
+function playChapter(idx) {
+  if (!pl.chapters[idx]) return;
+  pl.chIndex = idx;
+  const ch = pl.chapters[idx];
+  pl.sec = 0;
+  pl.total = ch.durationSec || pl.cur.min * 60;
+  $('plChapter').textContent = `${ch.chapterNo}-bob: ${ch.title}` + (pl.cur.narrator ? ` · ${pl.cur.narrator}` : '');
+  if (ch.audioUrl) {
+    pl.audio.src = ch.audioUrl;
+    pl.audio.playbackRate = parseFloat($('plSpeed').value) || 1;
+    pl.audio.play().then(() => {
+      pl.playing = true;
+      drawPlayer();
+      updateMediaSession();
+    }).catch(() => {
+      pl.playing = false;
+      drawPlayer();
+      toast('Audio faylni ijro etib bo‘lmadi.');
+    });
+  }
+  $('plPrevBtn').disabled = idx <= 0;
+  $('plNextBtn').disabled = idx >= pl.chapters.length - 1;
+}
+
+$('plPrevBtn').onclick = () => { if (pl.chIndex > 0) playChapter(pl.chIndex - 1); };
+$('plNextBtn').onclick = () => { if (pl.chIndex + 1 < pl.chapters.length) playChapter(pl.chIndex + 1); };
+
 function drawPlayer() {
   $('plRange').value = pl.total ? Math.round(pl.sec / pl.total * 100) : 0;
   $('plTime').textContent = `${mmss(pl.sec)} / ${mmss(pl.total)}`;
   $('plBtn').textContent = pl.playing ? 'To‘xtatish' : 'Davom ettirish';
 }
+
 function togglePlay() {
   if (!pl.cur) return;
-  pl.playing = !pl.playing;
-  if (pl.cur.audioPath) {
+  const ch = pl.chapters[pl.chIndex];
+  if (ch && ch.audioUrl) {
     if (pl.playing) {
-      pl.audio.play().catch(() => {
-        pl.playing = false;
-        toast('Audio faylni ijro etib bo‘lmadi.');
-        drawPlayer();
-      });
-    } else {
       pl.audio.pause();
+      pl.playing = false;
+    } else {
+      pl.audio.play().catch(() => {});
+      pl.playing = true;
     }
     drawPlayer();
     return;
   }
+  pl.playing = !pl.playing;
   if (pl.playing) {
     pl.timer = setInterval(() => {
-      pl.sec = Math.min(pl.total, pl.sec + 5);
+      pl.sec = Math.min(pl.total, pl.sec + 1);
       if (pl.sec >= pl.total) { pl.playing = false; clearInterval(pl.timer); stopSpeech(); }
       drawPlayer();
     }, 1000);
     try {
-      if ('speechSynthesis' in window) {
+      if ('speechSynthesis' in window && pl.cur.text?.[0]) {
         speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(pl.cur.text[0]);
         u.lang = 'uz-UZ';
@@ -937,13 +1307,138 @@ $('plBtn').onclick = togglePlay;
 $('plRange').oninput = e => {
   const newSec = Math.round(e.target.value / 100 * pl.total);
   pl.sec = newSec;
-  if (pl.cur && pl.cur.audioPath && Number.isFinite(pl.audio.duration)) {
+  if (pl.chapters[pl.chIndex]?.audioUrl && Number.isFinite(pl.audio.duration)) {
     pl.audio.currentTime = newSec;
   }
   drawPlayer();
 };
 
-/* ---------- AI yordamchi (serverda) ---------- */
+/* ---------- Profilim (Javonlar, Statistika, Offlayn, Buyurtmalar) ---------- */
+$('profAuthBtn').onclick = () => { setAuthMode('login'); openModal('mAuth'); setupTelegramWidget(); };
+
+async function loadProfile(silent = false) {
+  if (!state.user) {
+    $('profileLocked').hidden = false;
+    $('profileAuthed').hidden = true;
+    return;
+  }
+  $('profileLocked').hidden = true;
+  $('profileAuthed').hidden = false;
+
+  try {
+    const [profData, myOv, offlineBooks] = await Promise.all([
+      api('/api/profile'),
+      api('/api/my/overview'),
+      OfflineDB.getAll().catch(() => [])
+    ]);
+    state.profile = profData;
+    const u = profData.user;
+    $('profName').textContent = u.name;
+    $('profMeta').textContent = `${u.tg || u.username || ''} · ${u.university}`;
+    $('pfName').value = u.name;
+    $('pfUni').value = u.university;
+    if (u.avatarPath) {
+      $('profAvatar').src = u.avatarPath;
+      $('profAvatar').hidden = false;
+    } else {
+      $('profAvatar').hidden = true;
+    }
+
+    const st = profData.stats;
+    $('profStats').innerHTML =
+      `<div class="kpi"><b>${st.totalMinutes} daq</b><span>jami mutolaa</span></div>` +
+      `<div class="kpi"><b>${st.weekMinutes} daq</b><span>bu hafta</span></div>` +
+      `<div class="kpi"><b>${st.streakDays} kun</b><span>ketma-ket</span></div>` +
+      `<div class="kpi"><b>${st.completedCount}</b><span>o‘qilgan kitob</span></div>`;
+
+    $('profShelves').innerHTML = profData.shelves.map(s => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(s.name)} <small>${s.isPublic ? 'Ommaviy' : 'Shaxsiy'}</small></div>
+          <div class="small">${s.ebookIds.length} ta kitob</div>
+        </div>
+        ${!s.isSystem ? `<button class="btn danger sm" data-del-shelf="${s.id}">O‘chirish</button>` : ''}
+      </div>`).join('');
+    $('profShelves').querySelectorAll('[data-del-shelf]').forEach(b => b.onclick = async () => {
+      await api(`/api/shelves/${b.dataset.delShelf}`, { method: 'DELETE' });
+      loadProfile();
+    });
+
+    $('profProgress').innerHTML = profData.progress.length ? profData.progress.map(p => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(p.title)} <span class="tag ${p.completed ? '' : 'warn'}">${p.completed ? 'Tugatilgan' : 'Jarayonda'}</span></div>
+          <div class="small">${p.pageNo}-bet · ${mmss(p.audioSec)}</div>
+        </div>
+        <button class="btn line sm" data-open-eb="${esc(p.ebookId)}">Davom etish</button>
+      </div>`).join('') : '<p class="small">Hali o‘qish boshlanmagan.</p>';
+    $('profProgress').querySelectorAll('[data-open-eb]').forEach(b => b.onclick = () => openReader(b.dataset.openEb));
+
+    $('profBookmarks').innerHTML = profData.bookmarks.length ? profData.bookmarks.map(bm => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(bm.ebookTitle)}</div>
+          <div class="small">${esc(bm.note)}</div>
+        </div>
+        <button class="btn line sm" data-del-bm="${bm.id}">O‘chirish</button>
+      </div>`).join('') : '<p class="small">Xatcho‘plar yo‘q.</p>';
+    $('profBookmarks').querySelectorAll('[data-del-bm]').forEach(b => b.onclick = async () => {
+      await api(`/api/bookmarks/${b.dataset.delBm}`, { method: 'DELETE' });
+      loadProfile();
+    });
+
+    $('profOffline').innerHTML = offlineBooks.length ? offlineBooks.map(ob => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(ob.title)}</div>
+          <div class="small">${Math.max(1, Math.round(JSON.stringify(ob).length / 1024))} KB · offlayn tayyor</div>
+        </div>
+        <div class="row">
+          <button class="btn line sm" data-off-read="${esc(ob.id)}">O‘qish</button>
+          <button class="btn danger sm" data-off-del="${esc(ob.id)}">O‘chirish</button>
+        </div>
+      </div>`).join('') : '<p class="small">Offlayn saqlangan kitoblar yo‘q.</p>';
+    $('profOffline').querySelectorAll('[data-off-read]').forEach(b => b.onclick = () => openReader(b.dataset.offRead));
+    $('profOffline').querySelectorAll('[data-off-del]').forEach(b => b.onclick = async () => {
+      await OfflineDB.remove(b.dataset.offDel);
+      loadProfile();
+      toast('Offlayn nusxa o‘chirildi.');
+    });
+
+    $('profOrders').innerHTML = renderPurchasesHtml(myOv.myPurchases);
+    bindPurchaseActions($('profOrders'));
+    renderEbooks();
+  } catch (err) {
+    if (!silent) toast(err.message);
+  }
+}
+
+$('profForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const fd = new FormData();
+    fd.append('name', $('pfName').value.trim());
+    fd.append('university', $('pfUni').value.trim());
+    if ($('pfAvatarFile').files[0]) fd.append('avatar', $('pfAvatarFile').files[0]);
+    const res = await api('/api/profile', { method: 'PATCH', body: fd });
+    state.user = res.user;
+    renderUser();
+    loadProfile();
+    toast('Profil yangilandi!');
+  } catch (err) { toast(err.message); }
+};
+
+$('newShelfForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    await api('/api/shelves', { method: 'POST', body: { name: $('newShelfName').value.trim(), isPublic: $('newShelfPub').checked } });
+    e.target.reset();
+    loadProfile();
+    toast('Yangi javon yaratildi!');
+  } catch (err) { toast(err.message); }
+};
+
+/* ---------- AI yordamchi ---------- */
 function addMsg(text, who) {
   const d = document.createElement('div');
   d.className = `msg ${who}`;
@@ -958,19 +1453,12 @@ async function askAi(text) {
   $('chatSend').disabled = true;
   const out = addMsg('Javob tayyorlanmoqda…', 'a');
   try {
-    const res = await api('/api/ai/chat', {
-      method: 'POST',
-      body: { message: text, lat: state.userLat, lng: state.userLng }
-    });
+    const res = await api('/api/ai/chat', { method: 'POST', body: { message: text, lat: state.userLat, lng: state.userLng } });
     out.textContent = res.answer;
-    $('aiMode').textContent = res.mode === 'gemini' ? 'Gemini AI (server)' : 'Baza AI (lokal)';
+    $('aiMode').textContent = res.mode === 'gemini' ? 'Gemini AI' : 'Tezkor yordamchi';
     $('aiMode').className = res.mode === 'gemini' ? 'tag' : 'tag warn';
-  } catch (err) {
-    out.textContent = err.message;
-  } finally {
-    $('chatSend').disabled = false;
-    $('chat').scrollTop = $('chat').scrollHeight;
-  }
+  } catch (err) { out.textContent = err.message; }
+  finally { $('chatSend').disabled = false; $('chat').scrollTop = $('chat').scrollHeight; }
 }
 
 $('chatForm').onsubmit = e => {
@@ -987,16 +1475,13 @@ $('chatForm').onsubmit = e => {
   b.onclick = () => askAi(t);
   $('chips').appendChild(b);
 });
-addMsg('Salom! Men BookMap AI yordamchisiman. Javoblar serverdagi haqiqiy ma’lumotlar bazasiga asoslanadi.', 'a');
+addMsg('Salom! Men BookMap yordamchisiman. Kitob narxlari, yaqin do‘kon yoki chop etish haqida so‘rang.', 'a');
 
 /* ---------- Hamkor kabineti ---------- */
 $('partnerLoginForm').onsubmit = async e => {
   e.preventDefault();
   try {
-    const data = await api('/api/auth/login', {
-      method: 'POST',
-      body: { login: $('plUser').value.trim(), password: $('plPass').value }
-    });
+    const data = await api('/api/auth/login', { method: 'POST', body: { login: $('plUser').value.trim(), password: $('plPass').value } });
     if (data.user.role !== 'partner' && data.user.role !== 'admin') {
       toast('Bu hisob hamkor kabinetiga tegishli emas.');
       return;
@@ -1004,10 +1489,36 @@ $('partnerLoginForm').onsubmit = async e => {
     setSession(data.token, data.user);
     e.target.reset();
     toast('Kabinetga kirdingiz!');
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch (err) { toast(err.message); }
 };
+
+$('partnerAppForm').onsubmit = async e => {
+  e.preventDefault();
+  const btn = $('paSubmitBtn');
+  btn.disabled = true;
+  try {
+    await api('/api/partner-applications', {
+      method: 'POST',
+      body: {
+        kind: $('paKind').value,
+        name: $('paName').value.trim(),
+        place: $('paPlace').value.trim(),
+        address: $('paAddr').value.trim(),
+        contactName: $('paContact').value.trim(),
+        tgUsername: $('paTg').value.trim(),
+        phone: $('paPhone').value.trim(),
+        desiredLogin: $('paLogin').value.trim(),
+        password: $('paPass').value,
+        lat: state.userLat,
+        lng: state.userLng
+      }
+    });
+    e.target.reset();
+    toast('Arizangiz yuborildi! Moderator tasdiqlagach, login va parolingiz bilan kirasiz.');
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
+};
+
 $('cabLogoutBtn').onclick = doLogout;
 
 async function renderCabinet() {
@@ -1017,9 +1528,7 @@ async function renderCabinet() {
   if (!isAuthorized) return;
 
   try {
-    const query = state.user.role === 'admin' && state.adminSelectedPartner
-      ? `?partnerId=${encodeURIComponent(state.adminSelectedPartner)}`
-      : '';
+    const query = state.user.role === 'admin' && state.adminSelectedPartner ? `?partnerId=${encodeURIComponent(state.adminSelectedPartner)}` : '';
     const data = await api(`/api/partner/dashboard${query}`);
     const p = data.partner;
 
@@ -1045,18 +1554,14 @@ async function renderCabinet() {
         <div class="form-grid">
           <div class="field"><label for="cabPer">Bir bet narxi (so‘m, qora-oq)</label><input type="number" id="cabPer" value="${p.perPage}" min="1"></div>
           <div class="field"><label for="cabHrs">Tayyorlash (soat)</label><input type="number" id="cabHrs" value="${p.hours}" min="1"></div>
-          <div class="field"><label for="cabTg">Telegram Chat ID (xabarnoma uchun)</label><input type="text" id="cabTg" value="${esc(p.tgChatId || '')}" placeholder="Masalan: 123456789"></div>
+          <div class="field"><label for="cabTg">Telegram Chat ID</label><input type="text" id="cabTg" value="${esc(p.tgChatId || '')}" placeholder="123456789"></div>
         </div>
-        <button class="btn" id="cabSavePrint">Saqlash</button>
-      `;
+        <button class="btn" id="cabSavePrint">Saqlash</button>`;
       $('cabSavePrint').onclick = async () => {
         try {
-          await api('/api/partner/print-settings', {
-            method: 'PATCH',
-            body: { partnerId: p.id, perPage: +$('cabPer').value, hours: +$('cabHrs').value, tgChatId: $('cabTg').value.trim() }
-          });
+          await api('/api/partner/print-settings', { method: 'PATCH', body: { partnerId: p.id, perPage: +$('cabPer').value, hours: +$('cabHrs').value, tgChatId: $('cabTg').value.trim() } });
           await refreshOffersAndPartners();
-          toast('Bosmaxona ma’lumoti bazada yangilandi!');
+          toast('Bosmaxona ma’lumoti yangilandi!');
         } catch (err) { toast(err.message); }
       };
     } else {
@@ -1084,46 +1589,28 @@ async function renderCabinet() {
           <button class="btn" id="nbAdd">Qo‘shish</button>
         </div>
         <div class="row" style="margin-top:14px">
-          <div class="field" style="flex:1 1 200px"><label for="cabStoreTg">Telegram Chat ID (buyurtma xabari uchun)</label><input type="text" id="cabStoreTg" value="${esc(p.tgChatId || '')}" placeholder="Masalan: 123456789"></div>
+          <div class="field" style="flex:1 1 200px"><label for="cabStoreTg">Telegram Chat ID</label><input type="text" id="cabStoreTg" value="${esc(p.tgChatId || '')}" placeholder="123456789"></div>
           <div class="field" style="flex:2 1 240px"><label for="cabStoreAddr">Do‘kon manzili</label><input type="text" id="cabStoreAddr" value="${esc(p.address || '')}"></div>
           <button class="btn line" id="cabStoreSet" style="align-self:flex-end">Sozlamani saqlash</button>
-        </div>
-      `;
+        </div>`;
 
       $('cabBody').querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
         const id = b.dataset.save;
         try {
-          await api(`/api/partner/offers/${id}`, {
-            method: 'PATCH',
-            body: { price: +$(`pp${id}`).value, stock: +$(`ps${id}`).value }
-          });
+          await api(`/api/partner/offers/${id}`, { method: 'PATCH', body: { price: +$(`pp${id}`).value, stock: +$(`ps${id}`).value } });
           toast('Kitob narxi va qoldig‘i barcha qurilmalarda yangilandi!');
         } catch (err) { toast(err.message); }
       });
-
       $('nbAdd').onclick = async () => {
         try {
-          await api('/api/partner/offers', {
-            method: 'POST',
-            body: {
-              storeId: p.id,
-              title: $('nbT').value.trim(),
-              author: $('nbA').value.trim(),
-              price: +$('nbP').value,
-              stock: +$('nbS').value
-            }
-          });
+          await api('/api/partner/offers', { method: 'POST', body: { storeId: p.id, title: $('nbT').value.trim(), author: $('nbA').value.trim(), price: +$('nbP').value, stock: +$('nbS').value } });
           renderCabinet();
           toast('Yangi kitob qo‘shildi!');
         } catch (err) { toast(err.message); }
       };
-
       $('cabStoreSet').onclick = async () => {
         try {
-          await api('/api/partner/settings', {
-            method: 'PATCH',
-            body: { partnerId: p.id, tgChatId: $('cabStoreTg').value.trim(), address: $('cabStoreAddr').value.trim() }
-          });
+          await api('/api/partner/settings', { method: 'PATCH', body: { partnerId: p.id, tgChatId: $('cabStoreTg').value.trim(), address: $('cabStoreAddr').value.trim() } });
           toast('Do‘kon sozlamalari saqlandi!');
         } catch (err) { toast(err.message); }
       };
@@ -1134,13 +1621,10 @@ async function renderCabinet() {
       <div class="item">
         <div class="main">
           <div class="title">#BM-${o.no} <small>${esc(o.item)}</small></div>
-          <div class="meta">
-            <span>${fmt(o.amount)}</span>
-            <span>Buyurtmachi: ${esc(o.customerName)} (${esc(o.customerTg)})</span>
-          </div>
+          <div class="meta"><span>${fmt(o.amount)}</span><span>Buyurtmachi: ${esc(o.customerName)} (${esc(o.customerTg)})</span></div>
         </div>
         <div class="row">
-          ${o.pdfUploadId ? `<a class="btn line sm" href="/api/orders/${o.id}/pdf">PDF yuklab olish</a>` : ''}
+          ${o.pdfUploadId ? `<a class="btn line sm" href="/api/orders/${o.id}/pdf">Faylni yuklab olish</a>` : ''}
           <select data-ord="${o.id}" aria-label="Buyurtma holati">${statuses.map(s => `<option${o.status === s ? ' selected' : ''}>${s}</option>`).join('')}</select>
         </div>
       </div>`).join('') : '<p class="small">Bu hamkor uchun buyurtma yo‘q.</p>';
@@ -1151,12 +1635,29 @@ async function renderCabinet() {
         toast(`Holat yangilandi: ${sel.value}`);
       } catch (err) { toast(err.message); }
     });
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch (err) { toast(err.message); }
 }
 
 /* ---------- Moderator paneli ---------- */
+function detectAudioDuration(fileInput, minInput, secInput) {
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files[0];
+    if (!f) { secInput.value = '0'; return; }
+    const temp = document.createElement('audio');
+    temp.preload = 'metadata';
+    const url = URL.createObjectURL(f);
+    temp.src = url;
+    temp.onloadedmetadata = () => {
+      const sec = Math.round(temp.duration || 0);
+      secInput.value = String(sec);
+      if (minInput && sec > 0) minInput.value = String(Math.max(1, Math.round(sec / 60)));
+      URL.revokeObjectURL(url);
+    };
+  });
+}
+detectAudioDuration($('ebAudio'), $('ebMin'), $('ebDurationSec'));
+detectAudioDuration($('chAudio'), null, $('chDurationSec'));
+
 $('modRefreshBtn').onclick = loadModeratorDashboard;
 async function loadModeratorDashboard() {
   if (!state.user || state.user.role !== 'admin') return;
@@ -1164,11 +1665,39 @@ async function loadModeratorDashboard() {
     const data = await api('/api/admin/dashboard');
     state.stats = data.stats;
     renderHero();
+
     $('modKpis').innerHTML =
+      `<div class="kpi"><b>${data.stats.pendingApps || 0}</b><span>hamkor arizalari</span></div>` +
       `<div class="kpi"><b>${data.stats.openReports}</b><span>ochiq shikoyatlar</span></div>` +
       `<div class="kpi"><b>${data.stats.activeListings}</b><span>faol e’lonlar</span></div>` +
-      `<div class="kpi"><b>${data.stats.students}</b><span>talabalar</span></div>` +
-      `<div class="kpi"><b>${data.stats.orders}</b><span>buyurtmalar</span></div>`;
+      `<div class="kpi"><b>${data.stats.students}</b><span>talabalar</span></div>`;
+
+    $('modApps').innerHTML = data.applications?.length ? data.applications.map(a => `
+      <div class="item">
+        <div class="main">
+          <div class="title">${esc(a.name)} <small>${a.kind === 'print' ? 'Bosmaxona' : 'Kitob do‘koni'} · ${esc(a.place)}</small></div>
+          <div class="meta">
+            <span class="tag ${a.status === 'pending' ? 'warn' : (a.status === 'approved' ? '' : 'out')}">${a.status === 'pending' ? 'Kutilmoqda' : (a.status === 'approved' ? 'Tasdiqlangan' : 'Rad etilgan')}</span>
+            <span>${esc(a.contactName)} (${esc(a.tgUsername)} ${esc(a.phone)})</span>
+            <span>Login: <b>${esc(a.desiredLogin)}</b></span>
+          </div>
+          <div class="small">${esc(a.address)}</div>
+        </div>
+        ${a.status === 'pending' ? `
+          <div class="row">
+            <button class="btn sm" data-app-rev="approve" data-app-id="${a.id}">Tasdiqlash</button>
+            <button class="btn danger sm" data-app-rev="reject" data-app-id="${a.id}">Rad etish</button>
+          </div>` : ''}
+      </div>`).join('') : '<p class="small">Hozircha arizalar yo‘q.</p>';
+
+    $('modApps').querySelectorAll('[data-app-rev]').forEach(b => b.onclick = async () => {
+      try {
+        await api(`/api/admin/applications/${b.dataset.appId}/review`, { method: 'POST', body: { action: b.dataset.appRev } });
+        toast(b.dataset.appRev === 'approve' ? 'Hamkor tasdiqlandi va kabineti ochildi!' : 'Ariza rad etildi.');
+        await refreshOffersAndPartners();
+        loadModeratorDashboard();
+      } catch (err) { toast(err.message); }
+    });
 
     $('modReports').innerHTML = data.reports.length ? data.reports.map(r => `
       <div class="item">
@@ -1197,53 +1726,140 @@ async function loadModeratorDashboard() {
       } catch (err) { toast(err.message); }
     });
 
-    $('modListings').innerHTML = data.usedBooks.map(u => `
+    $('modListings').innerHTML = data.usedBooks.length ? data.usedBooks.map(u => `
       <div class="item">
         ${u.imagePath ? `<img class="thumb" src="${esc(u.imagePath)}" alt="" loading="lazy">` : ''}
         <div class="main">
           <div class="title">${esc(u.title)} <small>${esc(u.seller)} (${esc(u.tg)})</small></div>
-          <div class="meta">
-            <span>${fmt(u.price)}</span>
-            <span class="tag ${u.status === 'active' ? '' : 'out'}">${u.status === 'active' ? 'Faol' : u.status === 'sold' ? 'Sotilgan' : 'O‘chirilgan'}</span>
-          </div>
+          <div class="meta"><span>${fmt(u.price)}</span><span class="tag ${u.status === 'active' ? '' : 'out'}">${esc(u.status)}</span></div>
         </div>
         ${u.status !== 'removed' ? `<button class="btn danger sm" data-mod-del="${u.id}">O‘chirish</button>` : ''}
-      </div>`).join('');
+      </div>`).join('') : '<p class="small">Hozircha e’lonlar yo‘q.</p>';
 
     $('modListings').querySelectorAll('[data-mod-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Ushbu e’lonni o‘chirasizmi?')) return;
       try {
         await api(`/api/used-books/${b.dataset.modDel}`, { method: 'DELETE' });
-        toast('E’lon moderator tomonidan o‘chirildi.');
+        toast('E’lon o‘chirildi.');
         loadModeratorDashboard();
       } catch (err) { toast(err.message); }
     });
 
-    const modEbList = data.ebooks || state.ebooks || [];
+    const modEbList = data.ebooks || [];
     $('modEbooks').innerHTML = modEbList.length ? modEbList.map(eb => `
       <div class="item">
         <div class="main">
           <div class="title">${esc(eb.title)} <small>${eb.cat === 'adabiy' ? 'Adabiy' : 'Ilmiy'} · ${esc(eb.tag)}</small></div>
           <div class="meta">
-            <span>${eb.pdfPath ? 'PDF yuklangan' : 'Faqat matn'}</span>
-            <span>${eb.audioPath ? 'MP3 yuklangan' : `Demo audio (${eb.min} daq.)`}</span>
+            <span class="tag ${eb.status === 'published' ? '' : 'warn'}">${eb.status === 'published' ? 'E’lon qilingan' : 'Qoralama'}</span>
+            <span>${eb.hasPdf ? 'PDF bor' : 'Matn'}</span>
+            <span>${eb.chapters?.length || 0} bob (${eb.min} daq.)</span>
           </div>
         </div>
-        <button class="btn danger sm" data-eb-del="${esc(eb.id)}">O‘chirish</button>
+        <div class="row">
+          <button class="btn line sm" data-eb-edit="${esc(eb.id)}">Tahrirlash / Boblar</button>
+          <button class="btn danger sm" data-eb-del="${esc(eb.id)}">O‘chirish</button>
+        </div>
       </div>`).join('') : '<p class="small">Hozircha e-kitob yo‘q.</p>';
 
+    $('modEbooks').querySelectorAll('[data-eb-edit]').forEach(b => b.onclick = () => openEditEbook(modEbList.find(x => x.id === b.dataset.ebEdit)));
     $('modEbooks').querySelectorAll('[data-eb-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Haqiqatan ham ushbu e-kitob va uning barcha audio boblarini o‘chirmoqchimisiz?')) return;
       try {
-        const res = await api(`/api/admin/ebooks/${encodeURIComponent(b.dataset.ebDel)}`, { method: 'DELETE' });
-        state.ebooks = res.ebooks;
+        await api(`/api/admin/ebooks/${encodeURIComponent(b.dataset.ebDel)}`, { method: 'DELETE' });
+        state.ebooks = (await api('/api/bootstrap')).ebooks;
         renderEbooks();
         loadModeratorDashboard();
         toast('E-kitob o‘chirildi.');
       } catch (err) { toast(err.message); }
     });
-  } catch (err) {
-    toast(err.message);
-  }
+
+    $('modErrorLogs').innerHTML = data.errorLogs?.length ? data.errorLogs.slice(0, 10).map(l => `
+      <div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)">
+        <b>[${esc(l.level)}]</b> ${esc(l.route)} — ${esc(l.message)} <span style="opacity:.7">(${esc(l.createdAt)})</span>
+      </div>`).join('') : '<p class="small">Xatolar qayd etilmagan.</p>';
+  } catch (err) { toast(err.message); }
 }
+
+function openEditEbook(eb) {
+  if (!eb) return;
+  $('eeId').value = eb.id;
+  $('eeTitle').value = eb.title;
+  $('eeAuthor').value = eb.author || '';
+  $('eeNarrator').value = eb.narrator || '';
+  $('eeStatus').value = eb.status || 'published';
+  $('eeLicHolder').value = eb.licenseHolder || '';
+  $('eeLicUntil').value = eb.licenseUntil || '';
+  $('eeDesc').value = eb.description || '';
+  $('chNo').value = String((eb.chapters?.length || 0) + 1);
+  renderModalChapters(eb);
+  openModal('mEditEb');
+}
+
+function renderModalChapters(eb) {
+  $('eeChapterList').innerHTML = eb.chapters?.length
+    ? eb.chapters.map(c => `
+      <div class="item" style="padding:8px 10px">
+        <div class="main"><div class="small"><b>${c.chapterNo}. ${esc(c.title)}</b> (${mmss(c.durationSec)})</div></div>
+        <button type="button" class="btn danger sm" data-del-ch="${c.id}">O‘chirish</button>
+      </div>`).join('')
+    : '<p class="small">Boblar hali qo‘shilmagan.</p>';
+  $('eeChapterList').querySelectorAll('[data-del-ch]').forEach(btn => btn.onclick = async () => {
+    if (!confirm('Ushbu bobni o‘chirasizmi?')) return;
+    const res = await api(`/api/admin/chapters/${btn.dataset.delCh}`, { method: 'DELETE' });
+    const updated = res.ebooks.find(x => x.id === eb.id);
+    if (updated) renderModalChapters(updated);
+    loadModeratorDashboard();
+    toast('Bob o‘chirildi.');
+  });
+}
+
+$('editEbForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    await api(`/api/admin/ebooks/${encodeURIComponent($('eeId').value)}`, {
+      method: 'PATCH',
+      body: {
+        title: $('eeTitle').value.trim(),
+        author: $('eeAuthor').value.trim(),
+        narrator: $('eeNarrator').value.trim(),
+        status: $('eeStatus').value,
+        licenseHolder: $('eeLicHolder').value.trim(),
+        licenseUntil: $('eeLicUntil').value,
+        description: $('eeDesc').value.trim()
+      }
+    });
+    state.ebooks = (await api('/api/bootstrap')).ebooks;
+    renderEbooks();
+    loadModeratorDashboard();
+    toast('E-kitob yangilandi!');
+  } catch (err) { toast(err.message); }
+};
+
+$('addChapterForm').onsubmit = async e => {
+  e.preventDefault();
+  const btn = $('addChBtn');
+  btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append('chapterNo', $('chNo').value);
+    fd.append('title', $('chTitle').value.trim());
+    fd.append('durationSec', $('chDurationSec').value);
+    fd.append('textContent', $('chText').value.trim());
+    if ($('chAudio').files[0]) fd.append('audio', $('chAudio').files[0]);
+    const res = await api(`/api/admin/ebooks/${encodeURIComponent($('eeId').value)}/chapters`, { method: 'POST', body: fd });
+    e.target.reset();
+    $('chDurationSec').value = '0';
+    const updated = res.ebooks.find(x => x.id === $('eeId').value);
+    if (updated) {
+      $('chNo').value = String(updated.chapters.length + 1);
+      renderModalChapters(updated);
+    }
+    loadModeratorDashboard();
+    toast('Yangi bob qo‘shildi!');
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
+};
 
 $('ebookUploadForm').onsubmit = async e => {
   e.preventDefault();
@@ -1258,62 +1874,71 @@ $('ebookUploadForm').onsubmit = async e => {
     const fd = new FormData();
     fd.append('title', $('ebTitle').value.trim());
     fd.append('cat', $('ebCat').value);
+    fd.append('author', $('ebAuthor').value.trim());
+    fd.append('narrator', $('ebNarrator').value.trim());
+    fd.append('language', $('ebLang').value.trim());
     fd.append('tag', $('ebTag').value.trim());
-    fd.append('minutes', $('ebMin').value);
+    fd.append('status', $('ebStatus').value);
     fd.append('color', $('ebColor').value);
+    fd.append('licenseHolder', $('ebLicHolder').value.trim());
+    fd.append('licenseUntil', $('ebLicUntil').value);
+    fd.append('minutes', $('ebMin').value);
+    fd.append('durationSec', $('ebDurationSec').value);
+    fd.append('description', $('ebDesc').value.trim());
     fd.append('text', $('ebText').value.trim());
+    if ($('ebCover').files[0]) fd.append('cover', $('ebCover').files[0]);
     if ($('ebPdf').files[0]) fd.append('pdf', $('ebPdf').files[0]);
     if ($('ebAudio').files[0]) fd.append('audio', $('ebAudio').files[0]);
 
-    const res = await api('/api/admin/ebooks', { method: 'POST', body: fd });
-    state.ebooks = res.ebooks;
+    await api('/api/admin/ebooks', { method: 'POST', body: fd });
     e.target.reset();
     $('ebColor').value = '#0f766e';
-    $('ebMin').value = '30';
+    $('ebMin').value = '10';
+    $('ebDurationSec').value = '0';
     st.className = 'banner';
-    st.textContent = 'E-kitob muvaffaqiyatli yuklandi!';
+    st.textContent = 'E-kitob muvaffaqiyatli saqlandi!';
+    state.ebooks = (await api('/api/bootstrap')).ebooks;
     renderEbooks();
     loadModeratorDashboard();
-    toast('Yangi e-kitob va audio yuklandi! Endi barcha foydalanuvchilarda ko‘rinadi.');
+    toast('E-kitob saqlandi!');
   } catch (err) {
     st.className = 'banner err';
     st.textContent = 'Xatolik: ' + err.message;
     toast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'E-kitobni yuklash';
+    btn.textContent = 'E-kitobni saqlash';
   }
 };
 
-/* ---------- Loyiha va moliya ---------- */
-const num = id => Math.max(0, parseFloat($(id).value) || 0);
-function renderAbout() {
-  const com = num('cOrders') * num('cAvg') * num('cRate') / 100;
-  const sub = num('cStud') * Math.min(100, num('cPaid')) / 100 * num('cFee') / 12;
-  $('calcOut').innerHTML =
-    `<p>Komissiya (oyiga)</p><div class="big">${fmt(com)}</div>` +
-    `<p>Obuna (oyiga, yillik to‘lovdan): ${fmt(sub)}</p>` +
-    `<p>Jami oyiga: <b style="color:#fff">${fmt(com + sub)}</b></p>`;
-
-  const s = state.stats;
-  const goals = [
-    ['Talabalar', s.students, 300],
-    ['Buyurtmalar', s.orders, 100],
-    ['Hamkorlar', s.partners, 8],
-    ['Foydalanuvchi e’lonlari', s.activeListings, 50]
-  ];
-  $('goals').innerHTML = goals.map(([l, v, t]) => `
-    <div class="row" style="justify-content:space-between"><span>${l}</span><b style="color:var(--ink)">${v} / ${t}</b></div>
-    <div class="bar"><div style="width:${Math.min(100, v / t * 100)}%"></div></div>`).join('');
-
-  $('sysStatus').innerHTML =
-    `Ma’lumotlar bazasi: <b style="color:var(--good)">SQLite (faol)</b><br>` +
-    `Real vaqt ulanish: <b>WebSocket</b><br>` +
-    `Xarita: <b>OpenStreetMap + Leaflet</b><br>` +
-    `AI yordamchi: <b>${state.cfg.aiMode === 'gemini' ? 'Google Gemini API' : 'Baza asosida lokal AI'}</b><br>` +
-    `Telegram Bot: <b>${state.cfg.telegramEnabled ? 'Ulangan' : '.env da sozlanmagan'}</b>`;
-}
-['cOrders', 'cAvg', 'cRate', 'cStud', 'cPaid', 'cFee'].forEach(id => $(id).addEventListener('input', renderAbout));
+/* ---------- Huquqiy hujjatlar ---------- */
+const LEGAL_TEXTS = {
+  terms: {
+    title: 'Foydalanish shartlari',
+    html: `<p>1. BookMap Farg‘ona talabalari uchun kitob do‘konlari narxlarini solishtirish, bosmaxonalarda hujjat chop etish va ishlatilgan kitoblar almashinuvi platformasidir.</p>
+           <p>2. Foydalanuvchi joylagan e’lonlar haqqoniy bo‘lishi shart. Soxta yoki firibgarlik maqsadidagi e’lonlar moderator tomonidan o‘chiriladi.</p>
+           <p>3. Print va do‘kon buyurtmalarida narxlar hamkorlar tomonidan belgilanadi va real vaqtda yangilanadi.</p>`
+  },
+  privacy: {
+    title: 'Maxfiylik siyosati',
+    html: `<p>1. Biz faqat xizmat ko‘rsatish uchun zarur bo‘lgan ma’lumotlarni (ism, Telegram username, universitet va ixtiyoriy joylashuv) saqlaymiz.</p>
+           <p>2. Parollar serverda qaytarilmas (scrypt) usulda shifrlanadi. Joylashuv koordinatalari faqat masofani hisoblash uchun ishlatiladi va saqlanmaydi.</p>`
+  },
+  copyright: {
+    title: 'Mualliflik huquqi',
+    html: `<p>1. BookMap’dagi barcha e-kitob va audio materiallar faqat muallif/nashriyot ruxsati (litsenziya) yoki ochiq ta’lim litsenziyasi asosida joylashtiriladi.</p>
+           <p>2. Agar biror kontent mualliflik huquqingizni buzayotganini ko‘rsangiz, Telegram orqali @bookmap_fardubot ga murojaat qiling — kontent darhol tekshiriladi va olib tashlanadi.</p>`
+  }
+};
+document.querySelectorAll('[data-legal]').forEach(btn => {
+  btn.onclick = () => {
+    const doc = LEGAL_TEXTS[btn.dataset.legal];
+    if (!doc) return;
+    $('mLegalT').textContent = doc.title;
+    $('mLegalB').innerHTML = doc.html;
+    openModal('mLegal');
+  };
+});
 
 /* ---------- Ishga tushirish ---------- */
 async function bootstrap() {
@@ -1328,7 +1953,7 @@ async function bootstrap() {
     state.stats = data.stats;
     state.cfg = data.config;
 
-    $('aiMode').textContent = state.cfg.aiMode === 'gemini' ? 'Gemini AI (server)' : 'Baza AI (lokal)';
+    $('aiMode').textContent = state.cfg.aiMode === 'gemini' ? 'Gemini AI' : 'Tezkor yordamchi';
     $('aiMode').className = state.cfg.aiMode === 'gemini' ? 'tag' : 'tag warn';
 
     renderUser();
@@ -1337,7 +1962,7 @@ async function bootstrap() {
     renderMap();
     renderPrint();
     renderEbooks();
-    renderAbout();
+    if (state.user) loadProfile(true);
     connectWebSocket();
     initTelegramMiniApp();
   } catch (err) {

@@ -11,8 +11,8 @@ function buildContext(userLat, userLng) {
   const storeMap = new Map(partners.filter(p => p.kind === 'store').map(p => [p.id, p]));
   const offers = listOffers(userLat, userLng).filter(o => o.stock > 0);
   const shops = partners.filter(p => p.kind === 'print');
-  const used = listUsedBooks(false);
-  const ebooks = listEbooks();
+  const used = listUsedBooks(false).filter(u => u.status === 'active');
+  const ebooks = listEbooks(false);
 
   return {
     kitoblar: offers.map(o => ({

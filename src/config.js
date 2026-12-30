@@ -51,12 +51,14 @@ const PDF_DIR = path.join(UPLOADS_DIR, 'pdfs');
 const IMG_DIR = path.join(UPLOADS_DIR, 'images');
 const EBOOK_DIR = path.join(UPLOADS_DIR, 'ebooks');
 const AUDIO_DIR = path.join(UPLOADS_DIR, 'audio');
+const BACKUPS_DIR = path.join(path.dirname(DB_PATH), 'backups');
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 fs.mkdirSync(PDF_DIR, { recursive: true });
 fs.mkdirSync(IMG_DIR, { recursive: true });
 fs.mkdirSync(EBOOK_DIR, { recursive: true });
 fs.mkdirSync(AUDIO_DIR, { recursive: true });
+fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
 module.exports = {
   ROOT_DIR,
@@ -74,6 +76,7 @@ module.exports = {
   IMG_DIR,
   EBOOK_DIR,
   AUDIO_DIR,
+  BACKUPS_DIR,
   MAX_PDF_BYTES: (parseFloat(process.env.MAX_PDF_MB) || 100) * 1024 * 1024,
   MAX_IMAGE_BYTES: (parseFloat(process.env.MAX_IMAGE_MB) || 10) * 1024 * 1024,
   MAX_AUDIO_BYTES: (parseFloat(process.env.MAX_AUDIO_MB) || 100) * 1024 * 1024,

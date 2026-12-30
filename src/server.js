@@ -6,14 +6,17 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const config = require('./config');
-const { db, listPartners, listOffers, listUsedBooks, listEbooks, nextOrderNo, getStats, publicUser } = require('./db');
 const {
-  hashPassword, verifyPassword, signToken, verifyToken, extractToken,
+  db, ensureSystemShelves, listPartners, listOffers, listUsedBooks, listEbooks,
+  addOrderHistory, logSystemError, nextOrderNo, getStats, publicUser
+} = require('./db');
+const {
+  hashPassword, verifyPassword, signToken, verifyToken, signMediaToken, verifyMediaToken, extractToken,
   setAuthCookie, clearAuthCookie, verifyTelegramInitData, verifyTelegramLoginWidget,
   checkRateLimit, getClientIp, applySecurityHeaders, cleanText, normalizeTg, toPosInt
 } = require('./security');
 const { parseMultipart, isPdfBuffer, detectImageExt } = require('./multipart');
-const { countPdfPages } = require('./pdf');
+const { countPdfPages, countOfficePages } = require('./pdf');
 const { attachWebSocketServer } = require('./ws');
 const telegram = require('./telegram');
 const ai = require('./ai');
@@ -150,7 +153,7 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
 
   try {
-    /* ---------- Yuklangan e'lon rasmlari, e-kitob PDF va audio fayllari ---------- */
+    /* ---------- Yuklangan rasmlar (e'lon, muqova, avatar) ---------- */
     if (method === 'GET' && pathname.startsWith('/uploads/images/')) {
       const safeName = path.basename(pathname);
       if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(safeName)) {
@@ -163,34 +166,37 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (method === 'GET' && pathname.startsWith('/uploads/ebooks/')) {
-      const safeName = path.basename(pathname);
-      if (!/^[a-zA-Z0-9_-]+\.pdf$/.test(safeName)) {
-        return sendJson(res, 404, { error: 'E-kitob fayli topilmadi.' });
+    /* ---------- Yopiq e-kitob va audio fayllari (faqat vaqtinchalik imzolangan token bilan) ---------- */
+    if (method === 'GET' && pathname.startsWith('/api/media/ebook/')) {
+      const tok = pathname.slice('/api/media/ebook/'.length);
+      const payload = verifyMediaToken(tok);
+      if (!payload || payload.kind !== 'ebook' || !payload.file) {
+        return sendJson(res, 403, { error: 'Havola muddati tugagan yoki yaroqsiz. Qayta oching.' });
       }
-      const target = path.join(config.EBOOK_DIR, safeName);
+      const target = path.join(config.EBOOK_DIR, path.basename(payload.file));
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
         return sendJson(res, 404, { error: 'E-kitob fayli topilmadi.' });
       }
       res.writeHead(200, {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `inline; filename="${safeName}"`,
-        'Cache-Control': 'public, max-age=3600'
+        'Content-Disposition': `inline; filename="${path.basename(target)}"`,
+        'Cache-Control': 'private, no-store'
       });
       fs.createReadStream(target).pipe(res);
       return;
     }
 
-    if (method === 'GET' && pathname.startsWith('/uploads/audio/')) {
-      const safeName = path.basename(pathname);
-      if (!/^[a-zA-Z0-9_-]+\.(mp3|m4a|wav|ogg)$/.test(safeName)) {
-        return sendJson(res, 404, { error: 'Audio fayl topilmadi.' });
+    if (method === 'GET' && pathname.startsWith('/api/media/audio/')) {
+      const tok = pathname.slice('/api/media/audio/'.length);
+      const payload = verifyMediaToken(tok);
+      if (!payload || payload.kind !== 'audio' || !payload.file) {
+        return sendJson(res, 403, { error: 'Audio havolasi muddati tugagan yoki yaroqsiz.' });
       }
-      const target = path.join(config.AUDIO_DIR, safeName);
+      const target = path.join(config.AUDIO_DIR, path.basename(payload.file));
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
         return sendJson(res, 404, { error: 'Audio fayl topilmadi.' });
       }
-      const ext = path.extname(safeName).toLowerCase();
+      const ext = path.extname(target).toLowerCase();
       const audioMime = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg' }[ext] || 'audio/mpeg';
       const stat = fs.statSync(target);
       const range = req.headers.range;
@@ -203,7 +209,7 @@ const server = http.createServer(async (req, res) => {
           'Accept-Ranges': 'bytes',
           'Content-Length': (end - start) + 1,
           'Content-Type': audioMime,
-          'Cache-Control': 'public, max-age=3600'
+          'Cache-Control': 'private, no-store'
         });
         fs.createReadStream(target, { start, end }).pipe(res);
       } else {
@@ -211,7 +217,7 @@ const server = http.createServer(async (req, res) => {
           'Accept-Ranges': 'bytes',
           'Content-Length': stat.size,
           'Content-Type': audioMime,
-          'Cache-Control': 'public, max-age=3600'
+          'Cache-Control': 'private, no-store'
         });
         fs.createReadStream(target).pipe(res);
       }
@@ -390,34 +396,45 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { user: publicUser(user) });
       }
 
-      /* ---------- PDF yuklash va betlarni avtomatik sanash ---------- */
+      /* ---------- Print fayl yuklash (PDF / Word / PowerPoint) ---------- */
       if (method === 'POST' && pathname === '/api/print/upload') {
         if (!enforceRate(req, res, 'upload', 20, 15 * 60_000)) return;
         const { files } = await parseMultipart(req, config.MAX_PDF_BYTES + 1024 * 1024);
-        const pdf = files.file;
-        if (!pdf) return sendJson(res, 400, { error: 'PDF fayl tanlanmagan.' });
-        if (pdf.size > config.MAX_PDF_BYTES) {
-          return sendJson(res, 413, { error: `PDF hajmi ${Math.round(config.MAX_PDF_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+        const f = files.file;
+        if (!f) return sendJson(res, 400, { error: 'Fayl tanlanmagan.' });
+        if (f.size > config.MAX_PDF_BYTES) {
+          return sendJson(res, 413, { error: `Fayl hajmi ${Math.round(config.MAX_PDF_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
         }
-        if (!isPdfBuffer(pdf.buffer)) {
-          return sendJson(res, 400, { error: 'Faqat haqiqiy PDF fayl yuklash mumkin.' });
+        const ext = path.extname(f.originalName || '').toLowerCase();
+        const allowedExt = ['.pdf', '.doc', '.docx', '.ppt', '.pptx'];
+        if (!allowedExt.includes(ext)) {
+          return sendJson(res, 400, { error: 'Faqat PDF, Word (.doc/.docx) yoki PowerPoint (.ppt/.pptx) fayllarini yuklash mumkin.' });
         }
-        const detectedPages = countPdfPages(pdf.buffer);
+        if (ext === '.pdf' && !isPdfBuffer(f.buffer)) {
+          return sendJson(res, 400, { error: 'Yuklangan PDF fayl shikastlangan yoki haqiqiy PDF emas.' });
+        }
+
+        let detectedPages = null;
+        if (ext === '.pdf') detectedPages = countPdfPages(f.buffer);
+        else if (ext === '.docx' || ext === '.pptx') detectedPages = countOfficePages(f.buffer);
+
         const pages = detectedPages || 1;
-        const storedName = `${Date.now()}_${crypto.randomBytes(10).toString('hex')}.pdf`;
+        const fileKind = ext === '.pdf' ? 'pdf' : (ext.startsWith('.doc') ? 'word' : 'ppt');
+        const storedName = `${Date.now()}_${crypto.randomBytes(10).toString('hex')}${ext}`;
         const fullPath = path.join(config.PDF_DIR, storedName);
-        fs.writeFileSync(fullPath, pdf.buffer, { mode: 0o600 });
+        fs.writeFileSync(fullPath, f.buffer, { mode: 0o600 });
 
         const me = getAuthUser(req);
         const ins = db.prepare(`
-          INSERT INTO pdf_uploads (owner_id, stored_name, original_name, pages, size_bytes)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(me ? me.id : null, storedName, cleanText(pdf.originalName, 120) || 'document.pdf', pages, pdf.size);
+          INSERT INTO pdf_uploads (owner_id, stored_name, original_name, file_kind, pages, size_bytes)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(me ? me.id : null, storedName, cleanText(f.originalName, 120) || `document${ext}`, fileKind, pages, f.size);
 
         return sendJson(res, 201, {
           uploadId: Number(ins.lastInsertRowid),
-          originalName: cleanText(pdf.originalName, 120) || 'document.pdf',
-          sizeBytes: pdf.size,
+          originalName: cleanText(f.originalName, 120) || `document${ext}`,
+          fileKind,
+          sizeBytes: f.size,
           pages,
           autoDetected: Boolean(detectedPages)
         });
@@ -476,6 +493,9 @@ const server = http.createServer(async (req, res) => {
         let sellerId = null;
         let sellerTg = null;
         let pages = null;
+        let copies = 1;
+        let duplex = 0;
+        let pageRange = 'Hammasi';
         let isColor = 0;
         let binding = null;
         let pdfUploadId = null;
@@ -501,12 +521,13 @@ const server = http.createServer(async (req, res) => {
           usedBookId = toPosInt(body.usedBookId);
           if (!usedBookId) return sendJson(res, 400, { error: 'E’lon ID noto‘g‘ri.' });
           const used = db.prepare(`SELECT * FROM used_books WHERE id = ? AND status = 'active'`).get(usedBookId);
-          if (!used) return sendJson(res, 409, { error: 'Bu kitob allaqachon sotilgan yoki o‘chirilgan.' });
+          if (!used) return sendJson(res, 409, { error: 'Bu kitob allaqachon band qilingan, sotilgan yoki o‘chirilgan.' });
           if (me && used.seller_id === me.id) return sendJson(res, 400, { error: 'O‘zingizning e’loningizni sotib ola olmaysiz.' });
 
+          const isReserve = body.action === 'reserve';
           partnerId = `U${used.id}`;
           amount = used.price;
-          item = `${used.title} (ishlatilgan, 1 dona)`;
+          item = `${used.title} (ishlatilgan, 1 dona${isReserve ? ', 24 soat band' : ''})`;
           sellerId = used.seller_id;
           sellerTg = used.seller_tg;
           if (sellerId) {
@@ -514,7 +535,11 @@ const server = http.createServer(async (req, res) => {
             sellerChatId = sellerRow?.tg_chat_id || null;
           }
 
-          db.prepare(`UPDATE used_books SET status = 'sold' WHERE id = ?`).run(used.id);
+          if (isReserve) {
+            db.prepare(`UPDATE used_books SET status = 'reserved', reserved_by = ?, reserved_until = datetime('now', '+24 hours') WHERE id = ?`).run(me ? me.id : null, used.id);
+          } else {
+            db.prepare(`UPDATE used_books SET status = 'sold' WHERE id = ?`).run(used.id);
+          }
           ws.broadcast('used_updated', listUsedBooks(false));
         } else if (kind === 'print') {
           partnerId = cleanText(body.partnerId, 20);
@@ -523,12 +548,18 @@ const server = http.createServer(async (req, res) => {
 
           pages = toPosInt(body.pages, 1, 5000);
           if (!pages) return sendJson(res, 400, { error: 'Betlar soni 1 dan 5000 gacha bo‘lishi kerak.' });
+          copies = toPosInt(body.copies ?? 1, 1, 200) || 1;
+          duplex = body.duplex ? 1 : 0;
+          pageRange = cleanText(body.pageRange, 40) || 'Hammasi';
           isColor = body.isColor ? 1 : 0;
           const bindMap = { none: { label: 'muqovasiz', price: 0 }, spiral: { label: 'spiral', price: 5000 }, hard: { label: 'qattiq muqova', price: 25000 } };
           const bindKey = bindMap[body.binding] ? body.binding : 'none';
           binding = bindMap[bindKey].label;
-          amount = Math.round(pages * partner.per_page * (isColor ? 4 : 1) + bindMap[bindKey].price);
-          item = `${pages} bet, A4 ${isColor ? 'rangli' : 'qora-oq'}, ${binding}`;
+          const duplexFactor = duplex ? 0.85 : 1;
+          const perCopy = Math.round(pages * partner.per_page * (isColor ? 4 : 1) * duplexFactor + bindMap[bindKey].price);
+          amount = perCopy * copies;
+          item = `${pages} bet × ${copies} nusxa, A4 ${isColor ? 'rangli' : 'qora-oq'}, ${duplex ? '2 tomonlama' : '1 tomonlama'}, ${binding}`;
+          if (pageRange && pageRange !== 'Hammasi') item += ` [${pageRange}]`;
 
           if (body.pdfUploadId) {
             const uid = toPosInt(body.pdfUploadId);
@@ -546,15 +577,16 @@ const server = http.createServer(async (req, res) => {
           INSERT INTO orders (
             order_no, kind, item, partner_id, offer_id, used_book_id,
             customer_id, customer_name, customer_tg, seller_id, seller_tg,
-            amount, commission_amount, pages, is_color, binding, pdf_upload_id, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Yangi buyurtma')
+            amount, commission_amount, pages, copies, duplex, page_range, is_color, binding, pdf_upload_id, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Yangi buyurtma')
         `).run(
           orderNo, kind, item, partnerId, offerId, usedBookId,
           me ? me.id : null, customerName, customerTg, sellerId, sellerTg,
-          amount, commission, pages, isColor, binding, pdfUploadId
+          amount, commission, pages, copies, duplex, pageRange, isColor, binding, pdfUploadId
         );
 
         const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(ins.lastInsertRowid);
+        addOrderHistory(order.id, 'Yangi buyurtma', 'Buyurtma yaratildi', customerName);
         ws.broadcast('stats_updated', getStats());
         ws.broadcast('order_created', { orderNo: order.order_no, partnerId: order.partner_id, kind: order.kind }, client => {
           if (!client.user) return false;
@@ -579,19 +611,49 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      /* ---------- Buyurtmani bekor qilish (foydalanuvchi) ---------- */
+      if (method === 'POST' && pathname.match(/^\/api\/orders\/\d+\/cancel$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[3]);
+        const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+        if (!order) return sendJson(res, 404, { error: 'Buyurtma topilmadi.' });
+        if (user.role !== 'admin' && order.customer_id !== user.id) {
+          return sendJson(res, 403, { error: 'Faqat o‘zingizning buyurtmangizni bekor qila olasiz.' });
+        }
+        if (order.status !== 'Yangi buyurtma') {
+          return sendJson(res, 409, { error: 'Qabul qilingan yoki tayyor buyurtmani bekor qilib bo‘lmaydi.' });
+        }
+
+        db.prepare(`UPDATE orders SET status = 'Bekor qilindi', updated_at = datetime('now') WHERE id = ?`).run(order.id);
+        addOrderHistory(order.id, 'Bekor qilindi', 'Buyurtmachi tomonidan bekor qilindi', user.name);
+
+        if (order.kind === 'book' && order.offer_id) {
+          db.prepare(`UPDATE offers SET stock = stock + 1, updated_at = datetime('now') WHERE id = ?`).run(order.offer_id);
+          ws.broadcast('offers_updated', listOffers());
+        } else if (order.kind === 'used' && order.used_book_id) {
+          db.prepare(`UPDATE used_books SET status = 'active', reserved_by = NULL, reserved_until = NULL WHERE id = ? AND status IN ('reserved', 'sold')`).run(order.used_book_id);
+          ws.broadcast('used_updated', listUsedBooks(false));
+        }
+
+        ws.broadcast('order_updated', { id: order.id, no: order.order_no, status: 'Bekor qilindi', partnerId: order.partner_id });
+        return sendJson(res, 200, { ok: true, status: 'Bekor qilindi' });
+      }
+
       /* ---------- Talabaning o'z e'lonlari va buyurtmalari ---------- */
       if (method === 'GET' && pathname === '/api/my/overview') {
         const user = requireAuth(req, res);
         if (!user) return;
         const myListings = db.prepare(`
           SELECT id, title, author, orig_price AS orig, price, condition AS cond, place,
-                 image_path AS imagePath, status, created_at AS createdAt
+                 image_path AS imagePath, status, reserved_until AS reservedUntil, created_at AS createdAt
           FROM used_books WHERE seller_id = ? ORDER BY id DESC
         `).all(user.id);
         const mySales = db.prepare(`
           SELECT id, order_no AS no, item, amount, customer_name AS customerName, customer_tg AS customerTg, status, created_at AS createdAt
           FROM orders WHERE seller_id = ? ORDER BY id DESC
         `).all(user.id);
+        const histStmt = db.prepare(`SELECT status, note, changed_by AS changedBy, created_at AS createdAt FROM order_history WHERE order_id = ? ORDER BY id ASC`);
         const myPurchases = db.prepare(`
           SELECT o.id, o.order_no AS no, o.kind, o.item, o.amount, o.partner_id AS partnerId,
                  o.status, o.pdf_upload_id AS pdfUploadId, o.created_at AS createdAt,
@@ -599,7 +661,7 @@ const server = http.createServer(async (req, res) => {
           FROM orders o
           LEFT JOIN partners p ON p.id = o.partner_id
           WHERE o.customer_id = ? ORDER BY o.id DESC
-        `).all(user.id);
+        `).all(user.id).map(o => ({ ...o, history: histStmt.all(o.id) }));
         return sendJson(res, 200, { myListings, mySales, myPurchases });
       }
 
@@ -656,6 +718,35 @@ const server = http.createServer(async (req, res) => {
         ws.broadcast('used_updated', list);
         ws.broadcast('stats_updated', getStats());
         return sendJson(res, 201, { id: Number(ins.lastInsertRowid), usedBooks: list });
+      }
+
+      // E'lonni tahrirlash (faqat egasi yoki admin)
+      if (method === 'PATCH' && pathname.match(/^\/api\/used-books\/\d+$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[3]);
+        const row = db.prepare('SELECT * FROM used_books WHERE id = ?').get(id);
+        if (!row) return sendJson(res, 404, { error: 'E’lon topilmadi.' });
+        if (user.role !== 'admin' && row.seller_id !== user.id) {
+          return sendJson(res, 403, { error: 'Faqat o‘zingizning e’loningizni tahrirlay olasiz.' });
+        }
+        const body = await readJsonBody(req);
+        const title = cleanText(body.title, 80) || row.title;
+        const author = cleanText(body.author, 60) || row.author;
+        const orig = toPosInt(body.orig, 1, 50_000_000) || row.orig_price;
+        const price = toPosInt(body.price, 1, 50_000_000) || row.price;
+        if (price >= orig) return sendJson(res, 400, { error: 'Sotuv narxi asl narxdan past bo‘lishi kerak.' });
+        const condAllowed = ['Yangi kabi', 'Yaxshi', 'Qoniqarli'];
+        const cond = condAllowed.includes(body.cond) ? body.cond : row.condition;
+        const place = cleanText(body.place, 60) || row.place;
+
+        db.prepare(`
+          UPDATE used_books SET title = ?, author = ?, orig_price = ?, price = ?, condition = ?, place = ?
+          WHERE id = ?
+        `).run(title, author, orig, price, cond, place, id);
+        const list = listUsedBooks(false);
+        ws.broadcast('used_updated', list);
+        return sendJson(res, 200, { ok: true, usedBooks: list });
       }
 
       if (method === 'DELETE' && pathname.startsWith('/api/used-books/')) {
@@ -718,6 +809,7 @@ const server = http.createServer(async (req, res) => {
         if (!allowed) return sendJson(res, 403, { error: 'Bu buyurtmani yangilash huquqingiz yo‘q.' });
 
         db.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(body.status, id);
+        addOrderHistory(id, body.status, cleanText(body.note, 120) || 'Holat yangilandi', user.name);
         const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
 
         let partnerName = order.seller_tg ? `Sotuvchi (${order.seller_tg})` : order.partner_id;
@@ -853,6 +945,266 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      /* ---------- Foydalanuvchi profili, javonlar, progress, statistika ---------- */
+      if (method === 'GET' && pathname === '/api/profile') {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        ensureSystemShelves(user.id);
+
+        const progress = db.prepare(`
+          SELECT rp.ebook_id AS ebookId, rp.chapter_id AS chapterId, rp.page_no AS pageNo,
+                 rp.audio_sec AS audioSec, rp.completed, rp.completed_at AS completedAt, rp.updated_at AS updatedAt,
+                 e.title, e.author, e.color, e.cover_path AS coverPath, e.cat
+          FROM reading_progress rp
+          JOIN ebooks e ON e.id = rp.ebook_id
+          WHERE rp.user_id = ?
+          ORDER BY rp.updated_at DESC
+        `).all(user.id);
+
+        const shelves = db.prepare(`
+          SELECT id, name, is_public AS isPublic, is_system AS isSystem, system_key AS systemKey
+          FROM shelves WHERE user_id = ? ORDER BY is_system DESC, id ASC
+        `).all(user.id);
+        const shelfItemStmt = db.prepare(`SELECT ebook_id AS ebookId FROM shelf_items WHERE shelf_id = ?`);
+        const shelvesFull = shelves.map(s => ({
+          ...s,
+          ebookIds: shelfItemStmt.all(s.id).map(x => x.ebookId)
+        }));
+
+        const bookmarks = db.prepare(`
+          SELECT b.id, b.ebook_id AS ebookId, b.chapter_id AS chapterId, b.page_no AS pageNo,
+                 b.audio_sec AS audioSec, b.note, b.created_at AS createdAt, e.title AS ebookTitle
+          FROM bookmarks b
+          JOIN ebooks e ON e.id = b.ebook_id
+          WHERE b.user_id = ? ORDER BY b.id DESC LIMIT 50
+        `).all(user.id);
+
+        const totalMinutes = db.prepare(`SELECT COALESCE(SUM(minutes), 0) AS m FROM reading_sessions WHERE user_id = ?`).get(user.id).m;
+        const weekMinutes = db.prepare(`SELECT COALESCE(SUM(minutes), 0) AS m FROM reading_sessions WHERE user_id = ? AND activity_date >= date('now', '-6 days')`).get(user.id).m;
+        const daysRows = db.prepare(`SELECT DISTINCT activity_date AS d FROM reading_sessions WHERE user_id = ? ORDER BY activity_date DESC LIMIT 60`).all(user.id);
+        let streak = 0;
+        if (daysRows.length) {
+          const today = new Date().toISOString().slice(0, 10);
+          const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+          let cursor = daysRows[0].d === today ? today : (daysRows[0].d === yesterday ? yesterday : null);
+          const daySet = new Set(daysRows.map(x => x.d));
+          while (cursor && daySet.has(cursor)) {
+            streak += 1;
+            const prev = new Date(new Date(cursor + 'T00:00:00Z').getTime() - 86400_000);
+            cursor = prev.toISOString().slice(0, 10);
+          }
+        }
+
+        return sendJson(res, 200, {
+          user: publicUser(user),
+          progress,
+          shelves: shelvesFull,
+          bookmarks,
+          stats: {
+            totalMinutes,
+            weekMinutes,
+            streakDays: streak,
+            completedCount: progress.filter(p => p.completed).length,
+            readingCount: progress.filter(p => !p.completed).length
+          }
+        });
+      }
+
+      if (method === 'PATCH' && pathname === '/api/profile') {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        let fields = {};
+        let avatarPath = user.avatar_path;
+        const ct = req.headers['content-type'] || '';
+        if (ct.includes('multipart/form-data')) {
+          const parsed = await parseMultipart(req, config.MAX_IMAGE_BYTES + 1024 * 1024);
+          fields = parsed.fields;
+          const img = parsed.files.avatar;
+          if (img && img.size > 0) {
+            if (img.size > config.MAX_IMAGE_BYTES) {
+              return sendJson(res, 413, { error: `Rasm hajmi ${Math.round(config.MAX_IMAGE_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+            }
+            const ext = detectImageExt(img.buffer);
+            if (!ext) return sendJson(res, 400, { error: 'Rasm faqat JPG, PNG yoki WebP formatida bo‘lishi kerak.' });
+            const name = `av_${user.id}_${Date.now()}${ext}`;
+            fs.writeFileSync(path.join(config.IMG_DIR, name), img.buffer, { mode: 0o644 });
+            avatarPath = `/uploads/images/${name}`;
+          }
+        } else {
+          fields = await readJsonBody(req);
+        }
+
+        const name = cleanText(fields.name, 60) || user.name;
+        const university = cleanText(fields.university, 80) || user.university;
+        db.prepare(`UPDATE users SET name = ?, university = ?, avatar_path = ? WHERE id = ?`).run(name, university, avatarPath, user.id);
+        const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+        return sendJson(res, 200, { user: publicUser(updated) });
+      }
+
+      /* ---------- Yopiq e-kitob/audio vaqtinchalik havolalari ---------- */
+      if (method === 'POST' && pathname.match(/^\/api\/ebooks\/[^/]+\/access$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const id = cleanText(decodeURIComponent(pathname.split('/')[3]), 60);
+        const eb = db.prepare(`SELECT * FROM ebooks WHERE id = ?`).get(id);
+        if (!eb || (eb.status !== 'published' && user.role !== 'admin')) {
+          return sendJson(res, 404, { error: 'Kitob topilmadi.' });
+        }
+        db.prepare(`UPDATE ebooks SET views_count = views_count + 1 WHERE id = ?`).run(id);
+        const chapters = db.prepare(`SELECT id, chapter_no AS chapterNo, title, audio_path AS audioPath, duration_sec AS durationSec, text_content AS textContent FROM ebook_chapters WHERE ebook_id = ? ORDER BY chapter_no ASC, id ASC`).all(id);
+        const pdfUrl = eb.pdf_path ? `/api/media/ebook/${signMediaToken({ kind: 'ebook', uid: user.id, file: path.basename(eb.pdf_path) }, 900)}` : null;
+        const audioUrl = eb.audio_path ? `/api/media/audio/${signMediaToken({ kind: 'audio', uid: user.id, file: path.basename(eb.audio_path) }, 900)}` : null;
+        const chOut = chapters.map(c => ({
+          id: c.id,
+          chapterNo: c.chapterNo,
+          title: c.title,
+          durationSec: c.durationSec,
+          textContent: c.textContent,
+          audioUrl: c.audioPath ? `/api/media/audio/${signMediaToken({ kind: 'audio', uid: user.id, file: path.basename(c.audioPath) }, 900)}` : null
+        }));
+        return sendJson(res, 200, { pdfUrl, audioUrl, chapters: chOut });
+      }
+
+      /* ---------- O'qish / tinglash holati va statistika ---------- */
+      if (method === 'POST' && pathname.match(/^\/api\/ebooks\/[^/]+\/progress$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const ebookId = cleanText(decodeURIComponent(pathname.split('/')[3]), 60);
+        const eb = db.prepare('SELECT id FROM ebooks WHERE id = ?').get(ebookId);
+        if (!eb) return sendJson(res, 404, { error: 'E-kitob topilmadi.' });
+        const body = await readJsonBody(req);
+        const chapterId = body.chapterId ? toPosInt(body.chapterId) : null;
+        const pageNo = Math.max(1, parseInt(body.pageNo, 10) || 1);
+        const audioSec = Math.max(0, Math.floor(Number(body.audioSec) || 0));
+        const completed = body.completed ? 1 : 0;
+        const minutesSpent = Math.min(120, Math.max(0, Math.floor(Number(body.minutesSpent) || 0)));
+
+        db.prepare(`
+          INSERT INTO reading_progress (user_id, ebook_id, chapter_id, page_no, audio_sec, completed, completed_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END, datetime('now'))
+          ON CONFLICT(user_id, ebook_id) DO UPDATE SET
+            chapter_id = excluded.chapter_id,
+            page_no = excluded.page_no,
+            audio_sec = excluded.audio_sec,
+            completed = CASE WHEN excluded.completed = 1 THEN 1 ELSE reading_progress.completed END,
+            completed_at = CASE WHEN excluded.completed = 1 AND reading_progress.completed_at IS NULL THEN datetime('now') ELSE reading_progress.completed_at END,
+            updated_at = datetime('now')
+        `).run(user.id, ebookId, chapterId, pageNo, audioSec, completed, completed);
+
+        if (minutesSpent > 0) {
+          db.prepare(`INSERT INTO reading_sessions (user_id, ebook_id, minutes) VALUES (?, ?, ?)`).run(user.id, ebookId, minutesSpent);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+
+      /* ---------- Javonlar va xatcho'plar ---------- */
+      if (method === 'POST' && pathname === '/api/shelves') {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const body = await readJsonBody(req);
+        const name = cleanText(body.name, 40);
+        if (!name) return sendJson(res, 400, { error: 'Javon nomini kiriting.' });
+        const isPublic = body.isPublic ? 1 : 0;
+        const ins = db.prepare(`INSERT INTO shelves (user_id, name, is_public, is_system) VALUES (?, ?, ?, 0)`).run(user.id, name, isPublic);
+        return sendJson(res, 201, { id: Number(ins.lastInsertRowid), name, isPublic });
+      }
+
+      if (method === 'DELETE' && pathname.match(/^\/api\/shelves\/\d+$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[3]);
+        const sh = db.prepare('SELECT * FROM shelves WHERE id = ? AND user_id = ?').get(id, user.id);
+        if (!sh) return sendJson(res, 404, { error: 'Javon topilmadi.' });
+        if (sh.is_system) return sendJson(res, 400, { error: 'Asosiy javonlarni o‘chirib bo‘lmaydi.' });
+        db.prepare('DELETE FROM shelves WHERE id = ?').run(id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (method === 'POST' && pathname.match(/^\/api\/shelves\/\d+\/items$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const shelfId = toPosInt(pathname.split('/')[3]);
+        const sh = db.prepare('SELECT * FROM shelves WHERE id = ? AND user_id = ?').get(shelfId, user.id);
+        if (!sh) return sendJson(res, 404, { error: 'Javon topilmadi.' });
+        const body = await readJsonBody(req);
+        const ebookId = cleanText(body.ebookId, 60);
+        const exists = db.prepare('SELECT 1 FROM shelf_items WHERE shelf_id = ? AND ebook_id = ?').get(shelfId, ebookId);
+        if (exists) {
+          db.prepare('DELETE FROM shelf_items WHERE shelf_id = ? AND ebook_id = ?').run(shelfId, ebookId);
+          return sendJson(res, 200, { added: false });
+        }
+        db.prepare('INSERT OR IGNORE INTO shelf_items (shelf_id, ebook_id) VALUES (?, ?)').run(shelfId, ebookId);
+        return sendJson(res, 200, { added: true });
+      }
+
+      if (method === 'POST' && pathname.match(/^\/api\/ebooks\/[^/]+\/bookmarks$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const ebookId = cleanText(decodeURIComponent(pathname.split('/')[3]), 60);
+        const body = await readJsonBody(req);
+        const chapterId = body.chapterId ? toPosInt(body.chapterId) : null;
+        const pageNo = Math.max(1, parseInt(body.pageNo, 10) || 1);
+        const audioSec = Math.max(0, Math.floor(Number(body.audioSec) || 0));
+        const note = cleanText(body.note, 140) || 'Xatcho‘p';
+        const ins = db.prepare(`INSERT INTO bookmarks (user_id, ebook_id, chapter_id, page_no, audio_sec, note) VALUES (?, ?, ?, ?, ?, ?)`).run(user.id, ebookId, chapterId, pageNo, audioSec, note);
+        return sendJson(res, 201, { id: Number(ins.lastInsertRowid) });
+      }
+
+      if (method === 'DELETE' && pathname.match(/^\/api\/bookmarks\/\d+$/)) {
+        const user = requireAuth(req, res);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[3]);
+        db.prepare('DELETE FROM bookmarks WHERE id = ? AND user_id = ?').run(id, user.id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      /* ---------- Hamkor bo'lish uchun ariza ---------- */
+      if (method === 'POST' && pathname === '/api/partner-applications') {
+        if (!enforceRate(req, res, 'partner_app', 8, 15 * 60_000)) return;
+        const body = await readJsonBody(req);
+        const kind = body.kind === 'print' ? 'print' : 'store';
+        const name = cleanText(body.name, 70);
+        const place = cleanText(body.place, 60);
+        const address = cleanText(body.address, 140);
+        const contactName = cleanText(body.contactName, 60);
+        const tgUsername = normalizeTg(body.tgUsername);
+        const phone = cleanText(body.phone, 30);
+        const desiredLogin = cleanText(body.desiredLogin, 30).toLowerCase().replace(/[^a-z0-9_]/g, '');
+        const password = String(body.password || '');
+        const perPage = toPosInt(body.perPage || 300, 50, 50000) || 300;
+        const hours = toPosInt(body.hours || 4, 1, 168) || 4;
+        const lat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : config.DEFAULT_LAT;
+        const lng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : config.DEFAULT_LNG;
+
+        if (!name || !place || !address || !contactName || !tgUsername) {
+          return sendJson(res, 400, { error: 'Do‘kon/bosmaxona nomi, hudud, manzil, aloqa ismi va Telegram username’ni kiriting.' });
+        }
+        if (desiredLogin.length < 3) {
+          return sendJson(res, 400, { error: 'Login kamida 3 ta lotin harfi yoki raqamdan iborat bo‘lsin.' });
+        }
+        if (password.length < 6) {
+          return sendJson(res, 400, { error: 'Parol kamida 6 ta belgi bo‘lsin.' });
+        }
+        const existsUser = db.prepare('SELECT id FROM users WHERE lower(username) = ?').get(desiredLogin);
+        if (existsUser) {
+          return sendJson(res, 409, { error: 'Bu login band. Boshqa login tanlang.' });
+        }
+
+        const ins = db.prepare(`
+          INSERT INTO partner_applications (kind, name, place, address, lat, lng, per_page, hours, contact_name, tg_username, phone, desired_login, password_hash)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(kind, name, place, address, lat, lng, perPage, hours, contactName, tgUsername, phone, desiredLogin, hashPassword(password));
+
+        ws.broadcast('stats_updated', getStats());
+        if (config.TELEGRAM_ADMIN_CHAT_ID) {
+          telegram.sendTelegramMessage(
+            config.TELEGRAM_ADMIN_CHAT_ID,
+            `🤝 Yangi hamkor arizasi #${ins.lastInsertRowid}\nNomi: ${name} (${kind === 'print' ? 'Bosmaxona' : 'Kitob do‘koni'})\nManzil: ${address}\nAloqa: ${contactName} (${tgUsername} ${phone})`
+          ).catch(() => {});
+        }
+        return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid) });
+      }
+
       /* ---------- Moderator panel (faqat admin) ---------- */
       if (method === 'GET' && pathname === '/api/admin/dashboard') {
         const user = requireRole(req, res, ['admin']);
@@ -867,28 +1219,114 @@ const server = http.createServer(async (req, res) => {
           ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END, r.id DESC
         `).all();
         const usedBooks = listUsedBooks(true);
-        return sendJson(res, 200, { reports, usedBooks, ebooks: listEbooks(), stats: getStats(), partners: listPartners() });
+        const applications = db.prepare(`
+          SELECT id, kind, name, place, address, per_page AS perPage, hours, contact_name AS contactName,
+                 tg_username AS tgUsername, phone, desired_login AS desiredLogin, status, created_at AS createdAt
+          FROM partner_applications ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
+        `).all();
+        const errorLogs = db.prepare(`SELECT id, level, route, message, created_at AS createdAt FROM error_logs ORDER BY id DESC LIMIT 30`).all();
+        return sendJson(res, 200, {
+          reports,
+          usedBooks,
+          ebooks: listEbooks(true),
+          applications,
+          errorLogs,
+          stats: getStats(),
+          partners: listPartners()
+        });
       }
 
-      // Moderator: yangi e-kitob / audio yuklash
+      // Moderator: SQLite baza zaxira nusxasini yuklab olish
+      if (method === 'GET' && pathname === '/api/admin/backup') {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const backupFile = path.join(config.BACKUPS_DIR, `bookmap-backup-${Date.now()}.sqlite`);
+        db.exec(`VACUUM INTO '${backupFile.replace(/'/g, "''")}'`);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="bookmap-backup-${new Date().toISOString().slice(0, 10)}.sqlite"`,
+          'Cache-Control': 'no-store'
+        });
+        const stream = fs.createReadStream(backupFile);
+        stream.on('close', () => { try { fs.unlinkSync(backupFile); } catch {} });
+        stream.pipe(res);
+        return;
+      }
+
+      // Moderator: hamkor arizasini tasdiqlash / rad etish
+      if (method === 'POST' && pathname.match(/^\/api\/admin\/applications\/\d+\/review$/)) {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[4]);
+        const app = db.prepare('SELECT * FROM partner_applications WHERE id = ?').get(id);
+        if (!app || app.status !== 'pending') return sendJson(res, 404, { error: 'Kutilayotgan ariza topilmadi.' });
+        const body = await readJsonBody(req);
+
+        if (body.action === 'approve') {
+          const partnerId = (app.kind === 'print' ? 'P' : 'S') + app.id;
+          db.prepare(`
+            INSERT INTO partners (id, kind, name, place, address, lat, lng, per_page, hours, rating)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 4.9)
+          `).run(partnerId, app.kind, app.name, app.place, app.address, app.lat, app.lng, app.per_page, app.hours);
+
+          db.prepare(`
+            INSERT INTO users (name, username, tg_username, university, role, partner_id, password_hash)
+            VALUES (?, ?, ?, 'Hamkor', 'partner', ?, ?)
+          `).run(app.contact_name, app.desired_login, app.tg_username, partnerId, app.password_hash);
+
+          db.prepare(`UPDATE partner_applications SET status = 'approved', reviewed_at = datetime('now') WHERE id = ?`).run(id);
+          ws.broadcast('partners_updated', listPartners());
+          ws.broadcast('stats_updated', getStats());
+          return sendJson(res, 200, { ok: true, partnerId });
+        }
+
+        if (body.action === 'reject') {
+          db.prepare(`UPDATE partner_applications SET status = 'rejected', admin_note = ?, reviewed_at = datetime('now') WHERE id = ?`).run(cleanText(body.note, 200), id);
+          ws.broadcast('stats_updated', getStats());
+          return sendJson(res, 200, { ok: true });
+        }
+        return sendJson(res, 400, { error: 'Noto‘g‘ri amal.' });
+      }
+
+      // Moderator: yangi e-kitob / muqova / audio yuklash
       if (method === 'POST' && pathname === '/api/admin/ebooks') {
         const user = requireRole(req, res, ['admin']);
         if (!user) return;
-        const maxTotal = config.MAX_PDF_BYTES + config.MAX_AUDIO_BYTES + 2 * 1024 * 1024;
+        const maxTotal = config.MAX_PDF_BYTES + config.MAX_AUDIO_BYTES + config.MAX_IMAGE_BYTES + 2 * 1024 * 1024;
         const { fields, files } = await parseMultipart(req, maxTotal);
 
         const title = cleanText(fields.title, 100);
         const cat = fields.cat === 'adabiy' ? 'adabiy' : 'ilmiy';
+        const author = cleanText(fields.author, 80);
+        const narrator = cleanText(fields.narrator, 80);
+        const language = cleanText(fields.language, 40) || 'O‘zbekcha';
+        const description = cleanText(fields.description, 500);
         const tag = cleanText(fields.tag, 40) || (cat === 'adabiy' ? 'Adabiyot' : 'Darslik');
-        const minutes = toPosInt(fields.minutes || 30, 1, 2000) || 30;
+        const minutes = toPosInt(fields.minutes || 10, 1, 2000) || 10;
+        const durationSec = toPosInt(fields.durationSec || 0, 0, 120000) || 0;
         const rawColor = cleanText(fields.color, 12);
         const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : '#0f766e';
+        const status = fields.status === 'draft' ? 'draft' : 'published';
+        const licenseHolder = cleanText(fields.licenseHolder, 100);
+        const licenseUntil = cleanText(fields.licenseUntil, 20) || null;
         const rawText = String(fields.text || '').trim();
         const textLines = rawText
-          ? rawText.split(/\r?\n+/).map(l => cleanText(l, 600)).filter(Boolean).slice(0, 30)
-          : ['Ushbu kitobning to‘liq matnini PDF tugmasi orqali ochishingiz yoki audio sifatida tinglashingiz mumkin.'];
+          ? rawText.split(/\r?\n+/).map(l => cleanText(l, 600)).filter(Boolean).slice(0, 40)
+          : [];
 
         if (!title) return sendJson(res, 400, { error: 'Kitob nomini kiriting.' });
+
+        let coverPath = null;
+        if (files.cover && files.cover.size > 0) {
+          if (files.cover.size > config.MAX_IMAGE_BYTES) {
+            return sendJson(res, 413, { error: `Muqova rasmi ${Math.round(config.MAX_IMAGE_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+          }
+          const ext = detectImageExt(files.cover.buffer);
+          if (!ext) return sendJson(res, 400, { error: 'Muqova faqat JPG, PNG yoki WebP formatida bo‘lishi kerak.' });
+          const cname = `cov_${Date.now()}_${crypto.randomBytes(5).toString('hex')}${ext}`;
+          fs.writeFileSync(path.join(config.IMG_DIR, cname), files.cover.buffer, { mode: 0o644 });
+          coverPath = `/uploads/images/${cname}`;
+        }
 
         let pdfPath = null;
         if (files.pdf && files.pdf.size > 0) {
@@ -899,7 +1337,7 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 400, { error: 'E-kitob fayli haqiqiy PDF bo‘lishi kerak.' });
           }
           const pdfName = `eb_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.pdf`;
-          fs.writeFileSync(path.join(config.EBOOK_DIR, pdfName), files.pdf.buffer, { mode: 0o644 });
+          fs.writeFileSync(path.join(config.EBOOK_DIR, pdfName), files.pdf.buffer, { mode: 0o600 });
           pdfPath = `/uploads/ebooks/${pdfName}`;
         }
 
@@ -913,19 +1351,107 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 400, { error: 'Audio fayl faqat MP3, M4A, WAV yoki OGG formatida bo‘lishi kerak.' });
           }
           const audioName = `au_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
-          fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o644 });
+          fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o600 });
           audioPath = `/uploads/audio/${audioName}`;
         }
 
         const id = `eb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const finalMin = durationSec > 0 ? Math.max(1, Math.round(durationSec / 60)) : minutes;
         db.prepare(`
-          INSERT INTO ebooks (id, cat, title, tag, minutes, color, sample_json, pdf_path, audio_path)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, cat, title, tag, minutes, color, JSON.stringify(textLines), pdfPath, audioPath);
+          INSERT INTO ebooks (id, cat, title, author, narrator, language, description, tag, minutes, color, cover_path, sample_json, pdf_path, audio_path, status, license_holder, license_until)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, cat, title, author, narrator, language, description, tag, finalMin, color, coverPath, JSON.stringify(textLines), pdfPath, audioPath, status, licenseHolder, licenseUntil);
 
-        const ebooks = listEbooks();
-        ws.broadcast('ebooks_updated', ebooks);
-        return sendJson(res, 201, { id, ebooks });
+        // Agar audio yuklangan bo'lsa, avtomatik 1-bob sifatida ham qo'shish
+        if (audioPath) {
+          db.prepare(`
+            INSERT INTO ebook_chapters (ebook_id, chapter_no, title, audio_path, duration_sec, text_content)
+            VALUES (?, 1, ?, ?, ?, ?)
+          `).run(id, cleanText(fields.chapterTitle, 80) || '1-bob', audioPath, durationSec, rawText.slice(0, 2000));
+        }
+
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 201, { id, ebooks: listEbooks(true) });
+      }
+
+      // Moderator: e-kitobni tahrirlash / qoralama->e'lon qilish
+      if (method === 'PATCH' && pathname.match(/^\/api\/admin\/ebooks\/[^/]+$/)) {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const id = cleanText(decodeURIComponent(pathname.split('/')[4]), 60);
+        const row = db.prepare('SELECT * FROM ebooks WHERE id = ?').get(id);
+        if (!row) return sendJson(res, 404, { error: 'E-kitob topilmadi.' });
+        const body = await readJsonBody(req);
+        const title = cleanText(body.title, 100) || row.title;
+        const cat = body.cat === 'adabiy' || body.cat === 'ilmiy' ? body.cat : row.cat;
+        const author = body.author !== undefined ? cleanText(body.author, 80) : row.author;
+        const narrator = body.narrator !== undefined ? cleanText(body.narrator, 80) : row.narrator;
+        const language = body.language !== undefined ? cleanText(body.language, 40) : row.language;
+        const description = body.description !== undefined ? cleanText(body.description, 500) : row.description;
+        const tag = body.tag !== undefined ? cleanText(body.tag, 40) : row.tag;
+        const status = body.status === 'draft' || body.status === 'published' ? body.status : row.status;
+        const licenseHolder = body.licenseHolder !== undefined ? cleanText(body.licenseHolder, 100) : row.license_holder;
+        const licenseUntil = body.licenseUntil !== undefined ? (cleanText(body.licenseUntil, 20) || null) : row.license_until;
+
+        db.prepare(`
+          UPDATE ebooks SET title = ?, cat = ?, author = ?, narrator = ?, language = ?, description = ?, tag = ?, status = ?, license_holder = ?, license_until = ?
+          WHERE id = ?
+        `).run(title, cat, author, narrator, language, description, tag, status, licenseHolder, licenseUntil, id);
+
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 200, { ok: true, ebooks: listEbooks(true) });
+      }
+
+      // Moderator: e-kitobga yangi bob (audio) qo'shish
+      if (method === 'POST' && pathname.match(/^\/api\/admin\/ebooks\/[^/]+\/chapters$/)) {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const ebookId = cleanText(decodeURIComponent(pathname.split('/')[4]), 60);
+        const eb = db.prepare('SELECT id FROM ebooks WHERE id = ?').get(ebookId);
+        if (!eb) return sendJson(res, 404, { error: 'E-kitob topilmadi.' });
+
+        const { fields, files } = await parseMultipart(req, config.MAX_AUDIO_BYTES + 2 * 1024 * 1024);
+        const chapterNo = toPosInt(fields.chapterNo || 1, 1, 500) || 1;
+        const title = cleanText(fields.title, 100) || `${chapterNo}-bob`;
+        const durationSec = toPosInt(fields.durationSec || 0, 0, 120000) || 0;
+        const textContent = cleanText(fields.textContent, 4000);
+
+        let audioPath = null;
+        if (files.audio && files.audio.size > 0) {
+          if (files.audio.size > config.MAX_AUDIO_BYTES) {
+            return sendJson(res, 413, { error: `Audio hajmi ${Math.round(config.MAX_AUDIO_BYTES / 1024 / 1024)} MB dan oshmasligi kerak.` });
+          }
+          const ext = path.extname(files.audio.originalName || '').toLowerCase();
+          if (!['.mp3', '.m4a', '.wav', '.ogg'].includes(ext)) {
+            return sendJson(res, 400, { error: 'Audio faqat MP3, M4A, WAV yoki OGG bo‘lishi kerak.' });
+          }
+          const audioName = `ch_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
+          fs.writeFileSync(path.join(config.AUDIO_DIR, audioName), files.audio.buffer, { mode: 0o600 });
+          audioPath = `/uploads/audio/${audioName}`;
+        }
+
+        const ins = db.prepare(`
+          INSERT INTO ebook_chapters (ebook_id, chapter_no, title, audio_path, duration_sec, text_content)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(ebookId, chapterNo, title, audioPath, durationSec, textContent);
+
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 201, { id: Number(ins.lastInsertRowid), ebooks: listEbooks(true) });
+      }
+
+      if (method === 'DELETE' && pathname.match(/^\/api\/admin\/chapters\/\d+$/)) {
+        const user = requireRole(req, res, ['admin']);
+        if (!user) return;
+        const id = toPosInt(pathname.split('/')[4]);
+        const ch = db.prepare('SELECT * FROM ebook_chapters WHERE id = ?').get(id);
+        if (!ch) return sendJson(res, 404, { error: 'Bob topilmadi.' });
+        if (ch.audio_path) {
+          const a = path.join(config.AUDIO_DIR, path.basename(ch.audio_path));
+          if (fs.existsSync(a)) try { fs.unlinkSync(a); } catch {}
+        }
+        db.prepare('DELETE FROM ebook_chapters WHERE id = ?').run(id);
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 200, { ok: true, ebooks: listEbooks(true) });
       }
 
       // Moderator: e-kitobni o'chirish
@@ -935,6 +1461,10 @@ const server = http.createServer(async (req, res) => {
         const id = cleanText(decodeURIComponent(pathname.slice('/api/admin/ebooks/'.length)), 60);
         const row = db.prepare('SELECT * FROM ebooks WHERE id = ?').get(id);
         if (!row) return sendJson(res, 404, { error: 'E-kitob topilmadi.' });
+        if (row.cover_path) {
+          const c = path.join(config.IMG_DIR, path.basename(row.cover_path));
+          if (fs.existsSync(c)) try { fs.unlinkSync(c); } catch {}
+        }
         if (row.pdf_path) {
           const p = path.join(config.EBOOK_DIR, path.basename(row.pdf_path));
           if (fs.existsSync(p)) try { fs.unlinkSync(p); } catch {}
@@ -943,10 +1473,16 @@ const server = http.createServer(async (req, res) => {
           const a = path.join(config.AUDIO_DIR, path.basename(row.audio_path));
           if (fs.existsSync(a)) try { fs.unlinkSync(a); } catch {}
         }
+        const chs = db.prepare('SELECT audio_path FROM ebook_chapters WHERE ebook_id = ?').all(id);
+        for (const ch of chs) {
+          if (ch.audio_path) {
+            const a = path.join(config.AUDIO_DIR, path.basename(ch.audio_path));
+            if (fs.existsSync(a)) try { fs.unlinkSync(a); } catch {}
+          }
+        }
         db.prepare('DELETE FROM ebooks WHERE id = ?').run(id);
-        const ebooks = listEbooks();
-        ws.broadcast('ebooks_updated', ebooks);
-        return sendJson(res, 200, { ok: true, ebooks });
+        ws.broadcast('ebooks_updated', listEbooks(false));
+        return sendJson(res, 200, { ok: true, ebooks: listEbooks(true) });
       }
 
       if (method === 'POST' && pathname.match(/^\/api\/admin\/reports\/\d+\/action$/)) {
@@ -995,6 +1531,7 @@ const server = http.createServer(async (req, res) => {
     serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'), 'no-cache');
   } catch (err) {
     console.error('[Server xatolik]', err);
+    logSystemError(err.status && err.status < 500 ? 'warn' : 'error', pathname, err.message);
     if (!res.headersSent) {
       sendJson(res, err.status || 500, { error: err.status ? err.message : 'Serverda ichki xatolik yuz berdi.' });
     }
