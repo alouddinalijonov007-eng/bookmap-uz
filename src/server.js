@@ -153,6 +153,32 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
 
   try {
+    /* ---------- SEO: robots.txt va sitemap.xml ---------- */
+    if (method === 'GET' && pathname === '/robots.txt') {
+      const proto = req.headers['x-forwarded-proto'] || 'https';
+      const baseOrigin = config.APP_URL || `${proto}://${req.headers.host || 'bookmap-0ror.onrender.com'}`;
+      const body = [
+        'User-agent: *',
+        'Allow: /',
+        'Disallow: /api/',
+        'Disallow: /uploads/',
+        `Sitemap: ${baseOrigin}/sitemap.xml`
+      ].join('\n');
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      res.end(body);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/sitemap.xml') {
+      const proto = req.headers['x-forwarded-proto'] || 'https';
+      const baseOrigin = config.APP_URL || `${proto}://${req.headers.host || 'bookmap-0ror.onrender.com'}`;
+      const today = new Date().toISOString().slice(0, 10);
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${baseOrigin}/</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`;
+      res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      res.end(xml);
+      return;
+    }
+
     /* ---------- Yuklangan rasmlar (e'lon, muqova, avatar) ---------- */
     if (method === 'GET' && pathname.startsWith('/uploads/images/')) {
       const safeName = path.basename(pathname);
